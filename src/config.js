@@ -109,6 +109,11 @@ export function normalizeConfig(input) {
   // 的旧测试不会因此多出一个成员；真实运行由 index.js 的 Config schema 默认 true 开启。
   const narrator = input.narrator ?? false
   if (typeof narrator !== 'boolean') fail('narrator must be a boolean.')
+  // 本地 v2：外部角色预设文件路径（可选，空串表示走默认解析顺序）。
+  const presetsInput = input.presets_file ?? input.presetsFile ?? ''
+  if (typeof presetsInput !== 'string') fail('presets_file must be a string.')
+  const presets_file = presetsInput.trim()
+  if (presets_file.length > 512) fail('presets_file exceeds 512 characters.')
   const blockedValues = array(input.blockedModels ?? [], 'blockedModels', LIMITS.blockedModels)
   const blockedModels = blockedValues.map((value, index) => {
     const key = blockedModelKey(value)
@@ -168,7 +173,8 @@ export function normalizeConfig(input) {
     return { id, name, enabled, match, taskTypes, keywords, workers }
   })
   for (const group of groups) if (workerNames.has(group)) fail(`group collides with worker name: ${group}`)
-  const config = { quietMs, autoAssign, narrator, blockedModels, maxWorkersPerRound, rules }
+  const config = { quietMs, autoAssign, narrator, blockedModels, maxWorkersPerRound, rules,
+    ...(presets_file ? { presets_file } : {}) }
   for (const field of ['narratorRoute', 'verifierRoute', 'auditorRoute']) {
     const route = normalizeRoleRoute(input[field], field, blockedModels)
     if (route) config[field] = route

@@ -205,7 +205,7 @@ test('Service wrapper binds the frozen typertRemote in its constructor and deleg
 })
 
 test('options, models and modelInfo expose real catalogs with validated arguments and isolated snapshots', async t => {
-  const f = fixture(t, { config: autoConfig() })
+  const f = fixture(t, { config: { ...autoConfig(), presets_file: 'C:/__whale_pod_test__/missing-presets.json' } })
   const options = await f.remote.options({})
   assert.deepEqual(options.providers, [{ id: 'test', name: 'Test provider' }])
   assert.equal(options.taskTypes.length, 8)
@@ -234,7 +234,7 @@ test('options, models and modelInfo expose real catalogs with validated argument
 })
 
 test('Provider catalog failure degrades options without hiding static choices or saved configuration', async t => {
-  const f = fixture(t, { config: autoConfig(), providerError: 'Provider directory offline' })
+  const f = fixture(t, { config: { ...autoConfig(), presets_file: 'C:/__whale_pod_test__/missing-presets.json' }, providerError: 'Provider directory offline' })
   const options = await f.remote.options({})
   assert.deepEqual(options.providers, [])
   assert.equal(options.providerError, 'Provider directory offline')
@@ -242,7 +242,7 @@ test('Provider catalog failure degrades options without hiding static choices or
   assert.equal(options.roles.length, 10)
   assert.equal(options.teamTemplates.length, 6)
   const before = f.remote.config({})
-  assert.deepEqual(before.config, normalizeConfig(autoConfig()))
+  assert.deepEqual(before.config, normalizeConfig({ ...autoConfig(), presets_file: 'C:/__whale_pod_test__/missing-presets.json' }))
   // A route unrelated to the unavailable directory remains saveable and unchanged.
   const saved = await f.remote.saveConfig({ config: { ...before.config, quietMs: 45_000 } })
   assert.equal(saved.config.rules[0].workers[0].provider, 'test')

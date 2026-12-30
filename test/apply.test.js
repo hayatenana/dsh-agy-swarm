@@ -59,7 +59,7 @@ test('the plugin entry registers both projections, the command, the tools and th
     'Cordis validates the apply return value as an effect: a value here fails the whole plugin with "Invalid effect"')
   assert.deepEqual(f.registrations, ['agySwarm', MODE_KEY])
   assert.deepEqual(f.commands.map(command => command.name), ['swarm'])
-  assert.equal(f.tools.length, 7)
+  assert.equal(f.tools.length, 10)
   assert.equal(typeof f.ctx.service, 'function', 'the Remote service class is handed to Cordis')
   for (const name of ['subagent/start', 'subagent/end', 'agent/created', 'agent/disposed', 'agent/status', 'session/event']) {
     assert.equal((f.listeners[name] ?? []).length, 1, `${name} has one observer`)
@@ -69,7 +69,7 @@ test('the plugin entry registers both projections, the command, the tools and th
 test('a committed user message only reaches the automatic start when the Session enabled it', async t => {
   const f = harness(t)
   await apply(f.ctx, {})
-  const message = { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'Fix the flaky test' }] } }
+  const message = { type: 'user/message', data: { source: { kind: 'user' }, content: [{ type: 'text', text: '鲸群出动 Fix the flaky test' }] } }
   f.emit(f.root.session, message)
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(f.inbox.length, 0, 'the default selection is off')
@@ -179,17 +179,17 @@ test('a Host-interrupted child is not pre-parked by turn/end and retries through
 
 test('a Host-interrupted child retries until the budget is spent, then parks (turn/end cannot reset it)', async t => {
   const f = await activeBoard(t)
-  for (let attempt = 1; attempt <= 11; attempt++) {
+  for (let attempt = 1; attempt <= 4; attempt++) {
     f.turnEnd(f.childSession, { kind: 'aborted', reason: { kind: 'parent' } })
     f.settle({ parentSessionId: 'root', id: f.left.id, runId: 'run-' + attempt, stopReason: 'aborted' })
     await flush()
     const current = f.runtime.board(f.root).members.find(item => item.id === f.left.id)
-    if (attempt <= 10) {
+    if (attempt <= 3) {
       assert.equal(current.state, 'waiting', `attempt ${attempt} is retried`)
       assert.equal(current.fault, '')
     } else {
-      assert.equal(current.state, 'paused', 'the eleventh interruption exhausts the budget')
-      assert.equal(current.fault, 'host-cancelled ×11')
+      assert.equal(current.state, 'paused', 'the fourth interruption exhausts the 3-retry budget')
+      assert.equal(current.fault, 'host-cancelled ×4')
     }
   }
   assert.equal(f.runtime.board(f.root).posts.some(post => post.kind === 'notice' && /paused: aborted/.test(post.text)),

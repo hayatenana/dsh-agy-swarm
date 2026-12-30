@@ -4,7 +4,8 @@ import { createUserMessage } from '@deepseek-ai/dsh-llm'
 
 import { EVENT, LEAD, MONITOR, byName, line, note, narratorMember, openBoard, plan, retire } from './board.js'
 import { waitWithSignal } from './abort.js'
-import { boardIsLive } from './auto.js'
+import { boardIsLive, objectiveOf } from './auto.js'
+import { errorText, failureNotice, hasCurrentReport, interruptNotice, missingReportNotice } from './failure.js'
 import { MemberScheduler } from './scheduler.js'
 import { repositoryOf } from './seam.js'
 import { canResume, narratorTrigger, pendingForMember, recoveryTicket } from './delivery.js'
@@ -149,7 +150,7 @@ const faultText = error => String(error?.message ?? error).slice(0, 400)
 export const HOST_INTERRUPTED = new Set(['aborted', 'cancelled', 'canceled', 'interrupted', 'timeout'])
 
 /** Consecutive Host interruptions tolerated before the member is parked for a human to resume. */
-const HOST_INTERRUPT_RETRIES = 10
+export const HOST_INTERRUPT_RETRIES = 3
 // 空轮的自动收尾时限：一轮没有任何还在场的 worker/verifier 时，协调者空闲这么久就自动收尾。
 // 测试可以改 `rt.emptyRoundTtlMs` 把它调小；它不是配置项（normalizeConfig 不认识这个键）。
 const EMPTY_ROUND_TTL_MS = 10 * 60 * 1000
@@ -188,12 +189,29 @@ export class SwarmRuntime {
     // Root session id → when the user cancelled its turn (see USER_CANCEL_WINDOW_MS).
     this.userCancels = new Map()
     this.lifetime = new AbortController()
-    // 规则命中提案那一轮（delivery='prompt'）的说明：不插队发 user 消息，而是作为系统提示的一部分交给协调者。
+    // 规则命中/触发词那一轮的说明：作为 swarm_board 工具输出里的动态轮次信息，不再写进系统提示词。
     this.roundNotes = new Map()
+    // 缺报告检查：completed 后给一个短暂宽限期，仍未报告则发 notice 唤醒协调者。
+    this.noReportGraceMs = 5_000
+    this.noReportTimers = new Map()
+    this.noReportNotified = new Set()
+    // 最近一条用户消息（协调者主动开板时用作 objective 兜底）。
+    this.lastUserMessages = new Map()
     this.closed = false
   }
 
   board(root) { return this.projection.stateOf(root.session).board }
+
+  noteUserMessage(session, data) {
+    if (this.closed || !session?.header?.id) return
+    const text = objectiveOf(data)
+    if (text) this.lastUserMessages.set(session.header.id, text)
+  }
+
+  latestUserMessage(root) {
+    const id = root?.session?.header?.id
+    return id ? (this.lastUserMessages.get(id) ?? '') : ''
+  }
 
   // rootOf verifies exact live Agent identity. A separately opened child has no tree authority.
   locate(agent) {
@@ -750,11 +768,13 @@ export class SwarmRuntime {
               continue
             }
           } catch (lookupError) {
-            if (!signal.aborted) this.pause(root, boardId, m, faultText(lookupError))
+            if (!signal.aborted) this.pause(root, boardId, m, faultText(lookupError),
+              { notice: failureNotice(m, { stage: 'activation', error: lookupError }) })
             return
           }
         }
-        this.pause(root, boardId, m, faultText(error))
+        this.pause(root, boardId, m, faultText(error),
+          { notice: failureNotice(m, { stage: 'delivery', error }) })
         return
       }
     }
@@ -765,7 +785,7 @@ export class SwarmRuntime {
     return member.name.slice(0, 23) + '-' + member.id.slice(0, 8)
   }
 
-  pause(root, id, member, reason) {
+  pause(root, id, member, reason, options = {}) {
     const board = this.current(root, id)
     const latest = board?.members.find(m => m.id === member.id)
     if (!latest || ['paused', 'killed'].includes(latest.state)) return
@@ -773,7 +793,7 @@ export class SwarmRuntime {
     this.interrupts.delete(member.id)
     this.change(root, id, {
       update: [{ id: member.id, state: 'paused', fault: reason }],
-      posts: [note('system', member.role === 'coordinator' ? [] : [LEAD], 'notice', `@${member.name} paused: ${reason}`)],
+      posts: [note('system', member.role === 'coordinator' ? [] : [LEAD], 'notice', options.notice ?? `@${member.name} paused: ${reason}`)],
     })
     if (member.role !== 'coordinator') this.later(() => this.deliver(root, id))
   }
@@ -889,9 +909,15 @@ export class SwarmRuntime {
         this.interrupts.delete(m.id)
         this.settledRuns.set(info.id, info.runId)
         this.change(root, board.id, { update: [{ id: m.id, state: 'waiting' }] })
+        // Worker/auditor finished a turn: verify a current report exists; otherwise a delayed
+        // notice wakes the coordinator instead of letting the round sit silent.
+        if (['worker', 'auditor'].includes(m.role) && !hasCurrentReport(m)) {
+          this.scheduleNoReportCheck(root, board.id, m.id)
+        }
       } else if (HOST_INTERRUPTED.has(info.stopReason)) {
         // The Host cancelled the run: keep the member deliverable and let the retry tail below
-        // re-drive it. Announce the first attempt and the final give-up, stay quiet in between.
+        // re-drive it. Announce every attempt (bounded by HOST_INTERRUPT_RETRIES) instead of
+        // retrying silently, and always record stage/error/partial artifacts.
         this.settledRuns.set(info.id, info.runId)
         if (this.consumeUserCancel(root, m.id)) {
           // The user stopped this turn on purpose. Resuming would fight them: park the member and
@@ -902,15 +928,15 @@ export class SwarmRuntime {
         }
         const attempts = (this.interrupts.get(m.id) ?? 0) + 1
         this.interrupts.set(m.id, attempts)
+        const detail = info.error ?? info.errorMessage ?? ''
         if (attempts > HOST_INTERRUPT_RETRIES) {
           this.interrupts.delete(m.id)
-          this.pause(root, board.id, m, `host-cancelled ×${attempts}`)
+          const notice = failureNotice(m, { stage: 'run', stopReason: 'host-cancelled ' + info.stopReason,
+            error: detail, attempts: HOST_INTERRUPT_RETRIES, limit: HOST_INTERRUPT_RETRIES })
+          this.pause(root, board.id, m, `host-cancelled ×${attempts}`, { notice })
         } else {
-          const posts = []
-          if (attempts === 1) {
-            posts.push(note('system', m.role === 'coordinator' ? [] : [LEAD], 'notice',
-              `@${m.name} interrupted by the Host (${info.stopReason}); retrying up to ${HOST_INTERRUPT_RETRIES}×`))
-          }
+          const posts = [note('system', m.role === 'coordinator' ? [] : [LEAD], 'notice',
+            interruptNotice(m, { stopReason: info.stopReason, attempts, limit: HOST_INTERRUPT_RETRIES, error: detail }))]
           // A cancelled run leaves nothing in the outbox — the member already consumed its brief.
           // Waiting alone would wait forever, so re-arm it the same way a manual resume does.
           if (m.role !== 'coordinator' && this.pending(board, m).length === 0) {
@@ -919,13 +945,15 @@ export class SwarmRuntime {
           }
           this.change(root, board.id, {
             update: [{ id: m.id, state: 'waiting', fault: '' }],
-            ...(posts.length > 0 && { posts }),
+            posts,
           })
         }
       } else {
         this.interrupts.delete(m.id)
         this.settledRuns.set(info.id, info.runId)
-        this.pause(root, board.id, m, info.stopReason)
+        const detail = info.error ?? info.errorMessage ?? ''
+        const notice = failureNotice(m, { stage: 'run', error: detail || info.stopReason })
+        this.pause(root, board.id, m, [info.stopReason, errorText(detail)].filter(Boolean).join(': ').slice(0, 400), { notice })
       }
     }
     // Retry parked requests only after DSH has finished releasing this residency.
@@ -1022,6 +1050,35 @@ export class SwarmRuntime {
       posts: [note(member.name, [], 'notice', 'Worktree ' + checkout.path + '\nBranch ' + checkout.branch)] })
   }
 
+  scheduleNoReportCheck(root, boardId, memberId) {
+    if (this.closed) return
+    const key = boardId + ':' + memberId
+    const existing = this.noReportTimers.get(key)
+    if (existing) clearTimeout(existing)
+    const timer = setTimeout(() => {
+      this.noReportTimers.delete(key)
+      this.checkNoReport(root, boardId, memberId)
+    }, this.noReportGraceMs)
+    timer.unref?.()
+    this.noReportTimers.set(key, timer)
+  }
+
+  /** Public for tests: post a missing-report notice once per brief and wake the coordinator. */
+  checkNoReport(root, boardId, memberId) {
+    if (this.closed) return false
+    const board = this.current(root, boardId)
+    if (!board) return false
+    const m = board.members.find(item => item.id === memberId)
+    if (!m || m.state === 'killed' || m.state === 'working' || !['worker', 'auditor'].includes(m.role)) return false
+    if (hasCurrentReport(m)) return false
+    const key = boardId + ':' + memberId + ':' + (m.briefNo ?? 0)
+    if (this.noReportNotified.has(key)) return false
+    this.noReportNotified.add(key)
+    this.change(root, boardId, { posts: [note('system', [LEAD], 'notice', missingReportNotice(m))] })
+    this.later(() => this.deliver(root, boardId))
+    return true
+  }
+
   monitor(root, id) {
     if (!this.current(root, id)) return
     const existing = this.timers.get(id)
@@ -1040,7 +1097,12 @@ export class SwarmRuntime {
       // One alert per substantive change. Status transitions and monitor delivery cannot rearm it.
       const lastAlert = board.posts.findLastIndex(p => p.kind === 'monitor')
       if (!board.posts.slice(lastAlert + 1).some(p => p.from === 'user' || p.to.length || p.kind === 'notice')) return
-      const text = 'All members are quiet while the swarm is open. Inspect the board, follow up on missing reports or reviews, or finish the verified work.'
+      const missing = board.members.filter(m => ['worker', 'auditor'].includes(m.role)
+        && m.state !== 'killed' && m.started && !hasCurrentReport(m))
+      const missingText = missing.length
+        ? ' Missing reports: ' + missing.map(m => '@' + m.name + (m.briefNo ? ' (brief #' + m.briefNo + ')' : '')).join(', ') + '.'
+        : ''
+      const text = 'All members are quiet while the swarm is open. Inspect the board, follow up on missing reports or reviews, or finish the verified work.' + missingText
       this.background(this.publish(root, id, { posts: [note(MONITOR, [LEAD], 'monitor', text)] }))
     }, this.quietMs)
     timer.unref?.()
@@ -1141,6 +1203,10 @@ export class SwarmRuntime {
   close(root, board, delta) {
     this.clearEmptyRound(board.id)
     this.roundNotes.delete(board.id)
+    for (const [key, timer] of this.noReportTimers) {
+      if (key.startsWith(board.id + ':')) { clearTimeout(timer); this.noReportTimers.delete(key) }
+    }
+    for (const key of [...this.noReportNotified]) if (key.startsWith(board.id + ':')) this.noReportNotified.delete(key)
     const update = board.members.filter(m => m.state !== 'killed').map(m => ({ id: m.id,
       state: delta.phase === 'stopped' && hasChildSession(m) ? 'killed' : 'waiting' }))
     this.change(root, board.id, { ...delta, update })
@@ -1205,6 +1271,10 @@ export class SwarmRuntime {
     this.lifetime.abort()
     this.roundNotes.clear()
     this.userCancels.clear()
+    for (const timer of this.noReportTimers.values()) clearTimeout(timer)
+    this.noReportTimers.clear()
+    this.noReportNotified.clear()
+    this.lastUserMessages.clear()
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
     for (const timer of this.emptyTimers.values()) clearTimeout(timer)

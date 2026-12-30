@@ -2,13 +2,17 @@
  * Automatic swarm start for Sessions that enabled "swarm on every message".
  *
  * The trigger is DSH's `user/message` record: it is appended when the turn
- * claims queued input, so the text is exactly what the user submitted. While
- * the mode is on, every direct message with text starts a round — including
- * questions and short confirmations such as 「继续」「好的」. Starting reuses
- * `SwarmRuntime.startConfigured`, which keeps `/swarm <task>`, Web start, rule
- * matching, route validation and the coordinator guidance on one path. Since
- * 1.0.0 a matching rule only posts a candidate roster on every entry; no
- * worker is created or started until the coordinator calls `swarm_assign`.
+ * claims queued input, so the text is exactly what the user submitted. Local
+ * v2 gates auto start on trigger words (鲸群出动 / 出动鲸群 / 派sub / 派个sub),
+ * which are stripped from the objective/title, and on the Session's Whale Pod
+ * mode switch (ON required). Ordinary messages never open a board; `/swarm`
+ * stays the manual path. The coordinator can still open a round proactively
+ * with swarm_assign / swarm_open while mode is ON, or flip mode with
+ * `swarm_mode`. Starting reuses `SwarmRuntime.startConfigured`, which keeps
+ * `/swarm <task>`, Web start, rule matching, route validation and the
+ * coordinator guidance on one path. Since 1.0.0 a matching rule only posts a
+ * candidate roster; no worker is created or started until the coordinator
+ * calls `swarm_assign`.
  */
 
 import { LIMITS } from './config.js'
@@ -45,7 +49,34 @@ export function boardIsLive(board, now = Date.now(), quietMs = 0, pending = fals
 const MANUAL_PREFIX = '/swarm'
 
 /**
- * Model-visible text of one recorded user message.
+ * 触发词：自动开局仅当用户消息包含其中之一。普通消息（即使 mode 开着）不再自动开板；
+ * `/swarm <任务>` 手动命令路径保持不变。
+ */
+export const TRIGGER_WORDS = Object.freeze(['鲸群出动', '出动鲸群', '派sub', '派个sub'])
+const TRIGGER_PATTERN = /鲸群出动|出动鲸群|派\s*个?\s*sub/gi
+
+/** Return the matched trigger text ('' when none). Case-insensitive for the ASCII "sub". */
+export function matchTrigger(text) {
+  const value = String(text ?? '')
+  TRIGGER_PATTERN.lastIndex = 0
+  const hit = TRIGGER_PATTERN.exec(value)
+  return hit ? hit[0] : ''
+}
+
+export function hasTrigger(text) {
+  return matchTrigger(text) !== ''
+}
+
+/** Strip every trigger word plus leading separator punctuation, yielding the real objective. */
+export function stripTriggerWords(text) {
+  return String(text ?? '')
+    .replace(TRIGGER_PATTERN, ' ')
+    .replace(/^[\s,，、:：;；\-—–]+/, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+}
+
+/** * Model-visible text of one recorded user message.
  * @param data - `user/message` event payload.
  * @returns the trimmed text, or '' when the message is not a direct human prompt.
  */
@@ -90,10 +121,18 @@ export class SwarmAutoStart {
     const objective = objectiveOf(data)
     if (!objective) return
     this.failed.delete(agent)
-    if (!this.mode.enabled(agent.session) || objective.startsWith(MANUAL_PREFIX)) return
-    // 停摆的上一轮不再拦截：否则模式开着也永远不会建队。
+    // `/swarm` 是手动命令路径，永远交给命令处理器，不自动开局。
+    if (objective.startsWith(MANUAL_PREFIX)) return
+    // 自动开局仅当消息包含触发词；普通消息（即使 mode 开着）不再自动开板。
+    if (!hasTrigger(objective)) return
+    // 鲸群 mode 总开关：关闭时触发词也不自动开板；协调者可先用 swarm_mode 打开再派工。
+    if (this.mode?.enabled(agent.session) !== true) return
+    const stripped = stripTriggerWords(objective)
+    // 只发触发词（剥完为空）时退回原消息，仍能开板。
+    const effective = stripped || objective
+    // 停摆的上一轮不再拦截：否则永远不会建队。
     if (boardIsLive(this.rt.board(agent), Date.now(), this.rt.quietMs, this.rt.busy(agent))) return
-    if (objective.length > LIMITS.objective) {
+    if (effective.length > LIMITS.objective) {
       this.rt.ctx.logger.warn('agy-swarm auto start: the message exceeds the ' + LIMITS.objective + '-character objective limit')
       return
     }
@@ -109,7 +148,9 @@ export class SwarmAutoStart {
     // Register before returning from session/event. Writes must wait until the append is over.
     const promise = Promise.resolve().then(() => {
       controller.signal.throwIfAborted()
-      return this.rt.startConfigured(agent, objective, [], this.config(), controller.signal, 'prompt', () => this.mode.enabled(agent.session))
+      // 触发词开板同样受 mode 总开关控制：预检后再确认一次，避免期间被关掉。
+      return this.rt.startConfigured(agent, effective, [], this.config(), controller.signal, 'prompt',
+        () => this.mode?.enabled(agent.session) === true)
     })
     const observed = promise.catch(error => {
       if (!controller.signal.aborted && !this.rt.closed) {

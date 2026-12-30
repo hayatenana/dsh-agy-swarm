@@ -60,16 +60,17 @@ function toolHarness(channel) {
 for (const channel of ['rc', 'alpha']) {
   test(channel + ' offers bootstrap tools only in enabled root sessions and dispatches to the committed round', async () => {
     const f = toolHarness(channel)
-    assert.equal(f.catalog().length, 7)
+    assert.equal(f.catalog().length, 10)
     assert.ok(!f.tool('swarm_board', f.root))
     f.enable()
     assert.ok(f.tool('swarm_assign', f.root))
     assert.ok(!f.tool('swarm_finish', f.root))
     assert.ok(!f.tool('swarm_assign', f.worker))
+    assert.match(f.prompt(f.root), /You coordinate this Whale Pod/)
     assert.match(f.prompt(f.root), /read swarm_board first/)
-    assert.match(f.prompt(f.root), /Every direct user message — a question, a short confirmation, or a simple task included — is a Whale Pod task/)
-    assert.match(f.prompt(f.root), /use swarm_assign now to staff worker\(s\) for it/)
-    assert.match(f.prompt(f.root), /Do not repeat the user message, do not answer it yourself/)
+    assert.match(f.prompt(f.root), /use swarm_assign/i)
+    assert.match(f.prompt(f.root), /swarm_mode/)
+    assert.match(f.prompt(f.root), /Do not repeat the user message/)
     let release
     f.waiting(new Promise(resolve => { release = resolve }))
     const request = f.tool('swarm_board', f.root).execute({}, { agent: f.root, signal: new AbortController().signal })

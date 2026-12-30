@@ -1,4 +1,5 @@
 import { DEFAULT_MAX_WORKERS_PER_ROUND } from './config.js'
+import { presetsToOptions, readPresets } from './presets.js'
 
 const locale = (zh, en) => Object.freeze({ zh, en })
 
@@ -54,9 +55,20 @@ export const TEAM_TEMPLATES = Object.freeze([
 ].map(item => Object.freeze(item)))
 
 export function configurationOptions(config = {}) {
-  return structuredClone({ version: 1, taskTypes: TASK_TYPES, roles: ROLES, teamTemplates: TEAM_TEMPLATES,
+  // 有外部 presets.json 时优先用预设生成设置页选项；没有则回退到内置 TASK_TYPES/ROLES。
+  const presetData = readPresets({ config })
+  const derived = presetData.presets ? presetsToOptions(presetData.presets) : null
+  const taskTypes = derived?.taskTypes?.length ? derived.taskTypes : TASK_TYPES
+  const roles = derived?.roles?.length ? derived.roles : ROLES
+  // Team templates reference built-in role ids; keep only templates whose roles all exist
+  // in the active catalog so the settings client never receives a malformed option set.
+  const roleIds = new Set(roles.map(role => role.id))
+  const teamTemplates = TEAM_TEMPLATES.filter(template => template.roles.every(id => roleIds.has(id)))
+  return structuredClone({ version: 1, taskTypes, roles, teamTemplates,
     // 设置页展示的是「生效值」：normalizeConfig 缺省时关闭，但真实运行由 schema 默认开启，
     // 这里与 Config 的默认保持一致，避免开关一打开就显示成关闭。
     narrator: config.narrator ?? true,
-    blockedModels: config.blockedModels ?? [], maxWorkersPerRound: config.maxWorkersPerRound ?? DEFAULT_MAX_WORKERS_PER_ROUND })
+    blockedModels: config.blockedModels ?? [], maxWorkersPerRound: config.maxWorkersPerRound ?? DEFAULT_MAX_WORKERS_PER_ROUND,
+    presetsSource: presetData.exists ? presetData.path : '',
+    presetsError: presetData.error ?? '' })
 }

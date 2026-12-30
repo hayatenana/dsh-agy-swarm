@@ -148,7 +148,9 @@ test('api-push dry-run plans the current commit without credentials or network',
   assert.equal(plan.mode, 'dry')
   assert.equal(plan.commit, head)
   assert.equal(plan.parent, parent)
-  assert.equal(plan.owner, 'tigaly')
+  const origin = spawnSync('git', ['remote', 'get-url', 'origin'], { encoding: 'utf8', cwd: REPO_ROOT }).stdout.trim()
+  const originOwner = /github\.com[:/]([^/]+)\//.exec(origin)?.[1]
+  assert.equal(plan.owner, originOwner ?? 'tigaly')
   assert.equal(plan.name, 'dsh-agy-swarm')
   assert.ok(plan.files.length > 0, 'a commit must change at least one file')
   assert.equal(plan.tag, null)
