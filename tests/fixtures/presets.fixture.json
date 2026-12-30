@@ -1,0 +1,66 @@
+{
+  "version": "test-1",
+  "triggerWords": [
+    "鲸群出动",
+    "出动鲸群",
+    "派sub",
+    "派个sub"
+  ],
+  "taskTypes": [
+    {
+      "id": "engineering",
+      "name": "工程",
+      "description": "开发与修复",
+      "examples": [
+        "实现接口"
+      ]
+    }
+  ],
+  "roles": [
+    {
+      "id": "developer",
+      "name": "开发工程师",
+      "taskTypes": [
+        "engineering"
+      ],
+      "duties": [
+        "实现功能"
+      ],
+      "boundaries": [
+        "只改 owns"
+      ],
+      "deliverables": [
+        "改动清单"
+      ],
+      "defaultModel": {
+        "provider": "p",
+        "model": "m1",
+        "reasoningEffort": "high"
+      },
+      "optional": false,
+      "notes": "fixture"
+    },
+    {
+      "id": "tester",
+      "name": "测试工程师",
+      "taskTypes": [
+        "engineering"
+      ],
+      "duties": [
+        "写测试"
+      ],
+      "boundaries": [
+        "不改生产"
+      ],
+      "deliverables": [
+        "测试报告"
+      ],
+      "defaultModel": {
+        "provider": "p2",
+        "model": "m2"
+      },
+      "optional": false,
+      "notes": ""
+    }
+  ]
+}

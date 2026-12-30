@@ -78,6 +78,10 @@ export function normalizeConfig(input) {
   }
   const autoAssign = input.autoAssign ?? true
   if (typeof autoAssign !== 'boolean') fail('autoAssign must be a boolean.')
+  const presetsInput = input.presets_file ?? input.presetsFile ?? ''
+  if (typeof presetsInput !== 'string') fail('presets_file must be a string.')
+  const presets_file = presetsInput.trim()
+  if (presets_file.length > 512) fail('presets_file exceeds 512 characters.')
   const blockedValues = array(input.blockedModels ?? [], 'blockedModels', LIMITS.blockedModels)
   const blockedModels = blockedValues.map((value, index) => {
     const key = blockedModelKey(value)
@@ -137,7 +141,7 @@ export function normalizeConfig(input) {
     return { id, name, enabled, match, taskTypes, keywords, workers }
   })
   for (const group of groups) if (workerNames.has(group)) fail(`group collides with worker name: ${group}`)
-  const config = { quietMs, autoAssign, blockedModels, maxWorkersPerRound, rules }
+  const config = { quietMs, autoAssign, blockedModels, maxWorkersPerRound, presets_file, rules }
   if (Buffer.byteLength(JSON.stringify(config), 'utf8') > LIMITS.configBytes) {
     fail(`serialized config exceeds ${LIMITS.configBytes} bytes.`)
   }

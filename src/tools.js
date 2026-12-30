@@ -2,6 +2,9 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import { LEAD, boardText, byName, finish, message, note, plan, report, review, revise } from './board.js'
 import { waitWithSignal } from './abort.js'
 import { repositoryOf, resolveSeamRepo, rewritesSince, verifySeamCommit } from './seam.js'
+import { LIMITS } from './config.js'
+import { sectionText } from './prompt.js'
+import { prepareWorkersWithPresets, presetSummary, readPresets } from './presets.js'
 
 const string = (description, required = false) => ({ type: 'string', description, ...(required && { required }) })
 /**
@@ -25,30 +28,52 @@ const route = { type: 'object',
 const output = { schema: { type: 'string' }, render: (_, text) => [{ type: 'text', text }] }
 const lead = ['coordinator'], allRoles = ['coordinator', 'worker', 'verifier', 'auditor']
 
-const coordinatorPolicy = `You coordinate this Whale Pod in the current conversation. Use swarm_assign to name independent workers and publish one self-contained brief per worker. Each brief defines ownership, exclusions, deliverables and acceptance checks. Declare each worker's files with owns: ownership may not overlap a live member, and the batch is rejected if it does, so parallel workers never edit the same file. Keep acceptance checks to the few behaviours that actually prove the work: a check that restates facts the artifact already carries (version strings, file hashes) only makes the verifier redo work. When two workers share an interface, an end-to-end cross-module smoke cannot be satisfied from one branch, so it does not belong in any worker's acceptance checks — keep the per-worker check to its own interface contract instead, and place the smoke on the merged line. The duty resolves to exactly one role at run time: if this batch has a verifier, merge first and then ask it on the board for the smoke on the merge commit, waiting for its finding — it posts the result itself and never files it as a changes review against a worker whose own checks passed, because the integration, not the worker, is what failed; with no separate verifier you run it yourself and record it as self-verified in your finish summary — never as an independent pass. Name the merge commit you ran it on. Give it a large-magnitude or boundary case: on tame inputs two different implementations often agree and the smoke proves nothing. Failing it blocks the round, not the worker: a worker whose own checks passed stays verified — it is the integration that is not done, and you may not report the combination as working. Not running it is not a neutral state either: an unrun smoke leaves the integration unproven, so you may not report the combination as working while it is missing. The duty needs someone alive to answer, so retire members only after the merged check is done and its merge commit is on the board — a retired member cannot be asked, and a review signed before retirement does not count. Write each acceptance command with the absolute repo path it must run in (a bare "git diff" fails when the session cwd is not a repository) and, when the result depends on it, the commit you expect. Every worker and verifier you start runs in a fresh context and never sees this conversation, so its brief must carry everything it needs. When the work seems to need what this conversation already knows, summarize that into the brief instead of forking the context — you know what you left out, and a fork hands over your own reasoning along with your mistakes. Never treat an opinion from a forked context as independent verification: it read your thinking, not only the artifacts. Your prose and your acceptance checks are two descriptions of one contract: when they disagree, fix the brief or rule on the conflict — never leave a worker to guess which one you meant, and treat the checks as what will actually be run. Parallel work runs in isolated worktrees (isolated: true); you merge each branch into the main line only after its verifier passes. Require the worker's report to name its branch and commit, and check that commit is actually on that branch before merging — a clean working tree is not delivery, and a branch still sitting on its base commit means nothing was committed. In a shared directory (no branch per worker) you commit the verified work yourself before finishing, otherwise the round ends with every change still uncommitted; that commit is also the merged line the cross-module smoke runs on, so name it when you ask for or run the smoke. When you commit there, stage only the paths those workers own and never git add -A; never --amend, git reset, rebase or checkout -- either — in a shared tree those rewrite history other agents are standing on, and a reset can silently erase a commit whose author does not know it is gone. Use git show --stat <sha> to state a scope, never base..HEAD. That commit is also why a round that creates or changes files needs a repository before it starts: run git init (and make the first commit) first, because without one nothing this pod relies on — per-worker commits, the merged-line smoke, ownership conflicts — can apply. A round that finishes in a directory with no repository must say why it needed none. When a review catches a shortcut — a weakened assertion, a skipped test, evidence that no longer matches the snapshot — write it into the repository's CI as a hard guard rather than fixing only that one instance.
-The runtime assigns independent verifiers. Route questions through swarm_post; use the revise action of swarm_manage when acceptance criteria change. End your turn between reports so the user can steer. When idle, do not poll. Use swarm_finish only after every retained worker has a current pass. Auditor members (role: auditor) are the exception: they get no verifier, so they need no pass — only their own report on the board. Tell the user what was verified, what was retired and what remains uncertain. The user can inspect /swarm board.`
 
 export function registerSwarmTools(ctx, rt, { mode, auto } = {}) {
   // DSH assembles the first tool set and system prompt before recording user/message.
-  const firstStep = new Set(['swarm_board', 'swarm_assign'])
+  const firstStep = new Set(['swarm_board', 'swarm_assign', 'swarm_open', 'swarm_presets'])
   const definitions = new Map()
+  // A root lead (not a subagent and not a child opened separately) owns the Session switch.
+  const isRootLead = agent => {
+    if (!agent?.session || agent.session.header?.origin === 'subagent') return false
+    try { if (ctx.subagents.rootOf(agent) !== agent) return false } catch { return false }
+    return true
+  }
   const available = (agent, name, roles) => {
     if (!agent?.session || rt.closed || ctx.agents.get(agent.id) !== agent) return false
     const found = rt.locate(agent)
     if (found?.board.phase === 'active') return found.member.state !== 'killed' && roles.includes(found.member.role)
+    // swarm_mode is the escape hatch: the root lead always sees it, even with mode off,
+    // so the coordinator can turn the switch back on instead of clicking the UI.
+    if (name === 'swarm_mode') return isRootLead(agent)
     return firstStep.has(name) && agent.session.header.origin !== 'subagent' && mode?.enabled(agent.session) === true
   }
-  function register(name, description, roles, parameters, execute) {
+  const canProactivelyOpen = agent => isRootLead(agent) && (!mode || mode.enabled(agent.session) === true)
+  const targetFor = (agent, roles, options = {}) => {
+    const found = rt.locate(agent)
+    if (found?.board.phase === 'active') {
+      if (found.member.state === 'killed' || !roles.includes(found.member.role))
+        throw new Error('This action is unavailable to this swarm member.')
+      return found
+    }
+    if ((options.canOpen || options.noBoard) && canProactivelyOpen(agent)) {
+      // No active board: the coordinator may open one directly (or query presets), without a trigger word.
+      return { root: agent, board: null, member: null, needsOpen: true }
+    }
+    throw new Error('This action is unavailable to this swarm member.')
+  }
+  function register(name, description, roles, parameters, execute, options = {}) {
     const tool = defineTool({ name, description, parameters, output,
       async execute(args, exec) {
         exec.signal.throwIfAborted()
+        if (options.direct) return execute(args, { root: exec.agent }, exec.signal)
         const pending = auto?.waitForStart(exec.agent)
         if (pending) {
           const opened = await waitWithSignal(exec.signal, () => pending)
           if (!opened?.board || !rt.current(exec.agent, opened.board.id)) throw new Error('The requested Whale Pod round changed. Read the board again.')
         }
         exec.signal.throwIfAborted()
-        return execute(args, rt.require(exec.agent, roles), exec.signal)
+        return execute(args, targetFor(exec.agent, roles, options), exec.signal)
       },
     })
     const visible = agent => available(agent, name, roles)
@@ -72,6 +97,7 @@ export function registerSwarmTools(ctx, rt, { mode, auto } = {}) {
           command: string('Exact command the verifier can run, including the absolute repo path (git -C <repo> … when relevant) and, if the result depends on it, the commit it is expected at.', true),
           expect: string('The output or exit condition that proves it, e.g. "gap: 17" or "exit 0".', true),
         } }, description: 'Executable acceptance checks. The verifier runs exactly these and compares output instead of inventing its own checks. Name the repo path explicitly: a bare "git diff" fails when the session cwd is not a repository. Prefer one or two that prove the behaviour; do not restate version strings or hashes.' },
+        preset: string('Optional role preset id from presets.json (see swarm_presets). Injects the preset duties/boundaries/deliverables into the brief and fills its default model when route is omitted.'),
         route,
       } } },
       verifier_route: { ...route, description: 'Optional DSH provider/model for the independent verifier. It must be one of the routes DSH authorizes for child agents (DSH Settings → 允许 Agent 为子智能体选择模型); call list_subagent_models to list them. Omit to use the configured child default or inherit the coordinator.' },
@@ -80,7 +106,11 @@ export function registerSwarmTools(ctx, rt, { mode, auto } = {}) {
         description: 'Who verifies. auto (default) and separate assign one independent verifier per group of up to four workers; self lets the coordinator review reports directly without spawning a verifier.' },
       no_repo_reason: string('Required when the session working directory is not a git repository: why this round needs no version control. Recorded on the board.'),
     }, async (args, { root, board }, signal) => {
-      if (args.workers.some(w => w.isolated) && !ctx.tools.get('enter_worktree', root)) {
+      // Preset support: fill the default model and inject duties/boundaries before validation.
+      const presetData = readPresets({ config: rt.policy() })
+      const workers = prepareWorkersWithPresets(args.workers, presetData).workers
+      const effectiveArgs = { ...args, workers }
+      if (workers.some(w => w.isolated) && !ctx.tools.get('enter_worktree', root)) {
         throw new Error('Enable DSH’s worktree bundle or assign an existing isolated checkout with cwd.')
       }
       // 派活时就检查，而不是等到收队：一整夜的项目开发可以在没有版本控制的目录里跑完，
@@ -96,35 +126,86 @@ export function registerSwarmTools(ctx, rt, { mode, auto } = {}) {
       }
       // worker 的 cwd 可以指到协调者目录之外：那等于在没有版本控制的地方干活，
       // 而协调者那一侧的检查会显得一切正常。派活时就把它挡掉。
-      const strays = args.workers.filter(worker => worker.cwd && !repositoryOf(worker.cwd))
+      const strays = workers.filter(worker => worker.cwd && !repositoryOf(worker.cwd))
       if (strays.length) {
         throw new Error('These workers would work outside any git repository: '
           + strays.map(worker => worker.name + ' -> ' + worker.cwd).join(', ')
           + '. Their output would be unversioned; give them a cwd inside a repository, or initialize one there first.')
       }
-      const routes = [args.verifier_route, ...args.workers.map(w => w.route)].filter(Boolean)
+      const routes = [args.verifier_route, ...workers.map(w => w.route)].filter(Boolean)
       const unique = new Map(routes.map(r => [JSON.stringify([r.provider, r.model, r.reasoningEffort]), r]))
       await Promise.all([...unique.values()].map(r => rt.validateRoute(root, r, signal)))
-      const needsDefault = !args.verifier_route || args.workers.some(worker => !worker.route)
+      const needsDefault = !args.verifier_route || workers.some(worker => !worker.route)
       const defaultSelection = needsDefault ? await rt.resolveDefaultRoute(root, signal) : { origin: 'inherited' }
       signal.throwIfAborted()
-      const current = rt.current(root, board.id)
-      if (!current) throw new Error('The Whale Pod changed while preparing the assignments.')
+      let current = board ? rt.current(root, board.id) : null
+      if (board && !current) throw new Error('The Whale Pod changed while preparing the assignments.')
+      let opened = false
+      if (!current) {
+        // Coordinator opened this round directly (no trigger word): objective prefers the
+        // latest user message, then the supplied title, then the first brief.
+        const fromUser = rt.latestUserMessage?.(root) ?? ''
+        const objective = String(fromUser || args.title || workers[0]?.brief || 'Whale Pod').trim().slice(0, LIMITS.objective)
+        current = rt.open(root, objective)
+        opened = true
+      }
       // Default-route preflight is another await: close the explicit-route authorization window.
       for (const route of unique.values()) rt.assertRouteAuthorized(root, route)
-      const delta = plan(current, args, defaultSelection.route, defaultSelection.origin)
+      const delta = plan(current, effectiveArgs, defaultSelection.route, defaultSelection.origin)
+      if (opened) delta.update = [...(delta.update ?? []), { id: root.id, cursor: current.posts.at(-1)?.no ?? 0 }]
       // plan() stays pure; reject the complete batch before the first board write or activation.
       rt.validateAssignments(current, delta)
-      await rt.publish(root, board.id, delta)
-      return 'Assigned ' + delta.add.map(m => '@' + m.name).join(', ') + '. End the turn while waiting for mentions.'
-        + (args.workers.some(w => w.isolated && !w.cwd)
+      await rt.publish(root, current.id, delta)
+      return (opened ? 'Opened Whale Pod and assigned ' : 'Assigned ') + delta.add.map(m => '@' + m.name).join(', ') + '. End the turn while waiting for mentions.'
+        + (workers.some(w => w.isolated && !w.cwd)
           ? ' Isolated worktrees are based on the session cwd. If the session cwd is not a Git repository, reassign with cwd=<checkout path>.' : '')
-    })
+    }, { canOpen: true })
+
+  register('swarm_open', 'Open a Whale Pod round directly as coordinator, without a trigger word. Use when Whale Pod mode is enabled and no round is active.',
+    lead, {
+      title: string('Short public title of the Whale Pod.'),
+      objective: string('Optional objective; defaults to the latest user message, then the title.'),
+    }, async (args, { root, board }) => {
+      if (board) return 'A Whale Pod round is already active. Use swarm_board to read it.'
+      const fromUser = rt.latestUserMessage?.(root) ?? ''
+      const objective = String(args.objective ?? '').trim() || String(fromUser || args.title || 'Whale Pod').trim()
+      const opened = rt.open(root, objective.slice(0, LIMITS.objective))
+      if (String(args.title ?? '').trim()) rt.change(root, opened.id, { title: args.title.trim() })
+      return 'Opened Whale Pod "' + (args.title?.trim() || opened.title) + '". Staff it with swarm_assign or read swarm_board.'
+    }, { canOpen: true })
+
+  register('swarm_presets', 'List available role presets (id, default model, duties/boundaries counts, task types) from the configured presets file.',
+    lead, {}, () => presetSummary(readPresets({ config: rt.policy() })), { noBoard: true })
+
+  register('swarm_mode',
+    'Read or set the Whale Pod mode switch for this session. Call with no arguments (or status:true) to see whether Whale Pod mode is ON or OFF. Pass {enabled:true} or {enabled:false} to turn it on or off. When the user explicitly says a Whale Pod trigger word (鲸群出动 / 出动鲸群 / 派sub / 派个sub) but Whale Pod mode is OFF, the coordinator can call swarm_mode {enabled:true} to turn it on, then immediately staff the round with swarm_assign or swarm_open — no UI click or CUA needed. Only the root lead can use it.',
+    lead, {
+      enabled: { type: 'boolean', description: 'Optional. true turns Whale Pod mode on for this session; false turns it off. Omit to query the current state.' },
+      status: { type: 'boolean', description: 'Optional. true (or omitting enabled) returns the current Whale Pod mode state.' },
+    }, async (args, { root }) => {
+      if (!isRootLead(root)) throw new Error('This action is unavailable to this swarm member.')
+      if (!mode) throw new Error('Whale Pod mode is unavailable in this profile.')
+      if (args.enabled === undefined) {
+        return mode.enabled(root.session) === true
+          ? 'Whale Pod mode is ON for this session.'
+          : 'Whale Pod mode is OFF for this session. Call swarm_mode {enabled:true} to turn it on, then staff the round with swarm_assign or swarm_open.'
+      }
+      if (typeof args.enabled !== 'boolean') throw new TypeError('enabled must be a boolean.')
+      mode.save(root.session, args.enabled)
+      try { await ctx.sessions?.flush?.(root.session) } catch { /* the appended record stays durable on its own */ }
+      const now = mode.enabled(root.session) === true
+      return now
+        ? 'Whale Pod mode is now ON for this session. Staff the round with swarm_assign or swarm_open.'
+        : 'Whale Pod mode is now OFF for this session. Trigger words will no longer auto-open a board.'
+    }, { direct: true })
 
   register('swarm_board', 'Read the public roster, review status and ordered posts. Use after to continue a page.',
     allRoles, { after: { type: 'integer', description: 'Read posts after this number, starting at 0.' },
       member: string('Optional member filter, without @.') },
-    (args, { board }) => boardText(board, args))
+    (args, { root, board, member }) => {
+      const round = member?.role === 'coordinator' ? rt.roundNote(root) : ''
+      return (round ? 'Round note: ' + round + '\n\n' : '') + boardText(board, args)
+    })
 
   register('swarm_post', 'Post publicly. @name, @group and @all wake recipients. Set to explicitly when the message quotes a literal @handle.',
     allRoles, { text: string('Public message.', true), to: { type: 'array', items: { type: 'string' },
@@ -250,28 +331,7 @@ export function registerSwarmTools(ctx, rt, { mode, auto } = {}) {
     },
   })
   ctx.systemPrompt.section({ name: 'agy-swarm:role', order: ctx.systemPrompt.getSectionOrder('TEAM_POLICY'),
-    text: ({ agent }) => {
-      const f = rt.locate(agent)
-      if (!f || f.board.phase !== 'active') return available(agent, 'swarm_board', lead)
-        ? 'Whale Pod mode is enabled. On a direct user task, read swarm_board first. A matching rule may already have staffed the round. If there are no workers, use swarm_assign. Do not repeat the user message.'
-        : ''
-      if (f.member.state === 'killed') return ''
-      if (f.member.role === 'coordinator') {
-        // 自动建队那一轮的说明随系统提示下发：不再用 followup 插一条 user 消息。
-        const note = rt.roundNote(f.root)
-        return note ? `${coordinatorPolicy}\n${note}` : coordinatorPolicy
-      }
-      const job = f.member.role === 'worker'
-        ? 'Own only your assigned scope. Submit artifacts and checks with swarm_report. If a verifier requests changes, fix the issue and submit a new report. When the brief text and its declared acceptance checks disagree, the checks are the contract: implement those, and say in the report that you did and why they conflicted — never quietly pick one. When you work in an isolated worktree or on your own branch, your work is not delivered until it is committed: stage only the exact paths you own (never git add -A and never git add .), commit with a clear message, then report the branch, the commit hash and the files you touched. The coordinator merges branches, not working trees. In a shared working tree several agents share one index and one branch, so never rewrite history there: no --amend, no git reset in any form, no rebase, no checkout -- . To unstage, use git restore --staged <path>; when a commit is wrong, make another one that explains the fix. Check your scope with git show --stat <sha> rather than base..HEAD, because base..HEAD also contains the commits of every other agent.'
-        : f.member.role === 'auditor'
-          ? 'You are an independent acceptance auditor: the artifact under review is not yours to change. Run the acceptance checks the brief names, read the delivered artifacts, and record what you actually observed — a pass you did not verify is worse than a failed check. No verifier signs your report: it is the round\'s acceptance record, so state what passed, what failed, the exact commands and commits, and what you did not cover. Submit it with swarm_report.'
-          : 'Judge each assigned report against its brief. Read the delivered artifacts and check only the claims the verdict depends on; skip what the report already proved (file hashes, version strings, a second full-suite run) unless that exact fact is in dispute. When you quote a result, name the three things that make it reproducible: the exact command, the cwd or repo it ran in, and the HEAD it ran at — a number without them cannot be reused by anyone. Send swarm_review with the report post number: pass with one line of reasoning plus the residual risk you did not cover, or changes with file:line and observed versus expected behaviour. Do not re-derive the whole change. If the coordinator asks on the board for one cross-module smoke on the merged commit, that is inside your mandate — it is declared as a post-merge check, not an invented substitute for the ones in your brief; run it on the commit you are given and report that commit on the board rather than filing it as a changes review against a worker whose own checks passed.'
-      const setup = f.member.isolated && !f.member.checkout
-        ? ' First call enter_worktree to create or enter your isolated checkout. If unavailable, tell @coordinator on the board.' : ''
-      // 每条帖子全队都要为它付上下文（Astra 的通用成员模板原话：Keep posts short, every agent
-      // pays for every message in context）。所以把「短、用帖号引用、日志留本地」写进角色提示。
-      return `You are @${f.member.name}, a Whale Pod ${f.member.role}.${setup} ${job} Keep posts short: cite earlier posts by number (#12) instead of restating them, keep raw logs and long output local and quote only the line that matters. Every member pays for every post in context. Use swarm_board to read public briefs and swarm_post for coordination. End the turn when waiting. A mention opens the next turn in this same conversation.`
-    } })
+    text: ({ agent }) => sectionText({ agent, found: rt.locate(agent), mode, available }) })
 
   // Team members have one public communication channel. Host user messaging stays available.
   const bypass = new Set(['send_message', 'subagent', 'subagent_fork', 'wait_agent', 'interrupt_agent'])

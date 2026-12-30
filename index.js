@@ -38,12 +38,15 @@ export const Config = z.transform(z.object({
   autoAssign: z.boolean().default(true),
   blockedModels: z.array(z.string()).max(LIMITS.blockedModels).default([]),
   maxWorkersPerRound: z.natural().min(1).max(LIMITS.maxWorkersPerRound).default(DEFAULT_MAX_WORKERS_PER_ROUND),
+  presets_file: z.string().max(512).default(''),
   rules: z.array(ruleConfig).max(LIMITS.rules).default([]),
 }), normalizeConfig)
 
 const help = [
   '开局与收尾',
   '  /swarm <任务>                  开启鲸群协作（首词撞命令名时用 /swarm start <任务>）',
+  '  触发词 鲸群出动/出动鲸群/派sub/派个sub  鲸群 mode 开启时，消息包含触发词会自动开板并剥掉触发词',
+  '  swarm_mode 工具                 查询/切换本会话鲸群 mode（mode 关闭时协调者可用它开启后再派工）',
   '  /swarm stop                    停止本轮协作（讨论板保留只读）',
   '查看进展',
   '  /swarm board [编号] [@成员]    查看讨论板消息（可按起始 #编号 或 @成员 筛选）',
@@ -137,9 +140,24 @@ export async function command(rt, getConfig, { agent, rawInput, attachments, sig
 
 export async function apply(ctx, config) {
   let currentConfig = normalizeConfig(config)
-  // RC exports the writer from session. Alpha moved the concrete writer to session-store.
-  const records = typeof sessionApi.appendPluginRecord === 'function'
-    ? sessionApi : await import('@deepseek-ai/dsh-session-store')
+  // DSH 0.4 moved the concrete writer to session-store, and a profile-installed
+  // copy of session-store is a different module instance from the host's
+  // Session class: appendPluginRecord's private-method brand check then throws
+  // "Receiver must be an instance of class Session". Resolve the store next to
+  // the host's dsh-session module (the same copy the live Session came from)
+  // before falling back to the profile copy.
+  let records = sessionApi
+  if (typeof records.appendPluginRecord !== 'function') {
+    try {
+      const sessionUrl = import.meta.resolve('@deepseek-ai/dsh-session')
+      const hostStore = await import(new URL('../../dsh-session-store/lib/index.js', sessionUrl).href)
+      if (typeof hostStore.appendPluginRecord === 'function') records = hostStore
+    } catch {
+      // Resolution is best-effort; the profile copy below still supports hosts
+      // whose Session class shares its module instance.
+    }
+    if (typeof records.appendPluginRecord !== 'function') records = await import('@deepseek-ai/dsh-session-store')
+  }
   const handle = await ctx.sessionProjections.register(projection)
   const modeHandle = await ctx.sessionProjections.register(modeProjection)
   const rt = new SwarmRuntime(ctx, handle, currentConfig.quietMs, records.appendPluginRecord, () => currentConfig)
@@ -166,7 +184,10 @@ export async function apply(ctx, config) {
   ctx.on('session/event', (session, event) => {
     if (event.type === 'user/message') {
       const agent = ctx.agents.get(session.id)
-      if (agent?.session === session) auto.maybeStart(agent, event.data)
+      if (agent?.session === session) {
+        rt.noteUserMessage(session, event.data)
+        auto.maybeStart(agent, event.data)
+      }
       return
     }
     // 用户按下原生停止时，宿主把协调者那一轮的 turn/end 标成 aborted + reason.kind === 'user'。

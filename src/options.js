@@ -1,4 +1,5 @@
 import { DEFAULT_MAX_WORKERS_PER_ROUND } from './config.js'
+import { presetsToOptions, readPresets } from './presets.js'
 
 const locale = (zh, en) => Object.freeze({ zh, en })
 
@@ -54,6 +55,13 @@ export const TEAM_TEMPLATES = Object.freeze([
 ].map(item => Object.freeze(item)))
 
 export function configurationOptions(config = {}) {
-  return structuredClone({ version: 1, taskTypes: TASK_TYPES, roles: ROLES, teamTemplates: TEAM_TEMPLATES,
-    blockedModels: config.blockedModels ?? [], maxWorkersPerRound: config.maxWorkersPerRound ?? DEFAULT_MAX_WORKERS_PER_ROUND })
+  // 有外部 presets.json 时优先用预设生成设置页选项；没有则回退到内置 TASK_TYPES/ROLES。
+  const presetData = readPresets({ config })
+  const derived = presetData.presets ? presetsToOptions(presetData.presets) : null
+  const taskTypes = derived?.taskTypes?.length ? derived.taskTypes : TASK_TYPES
+  const roles = derived?.roles?.length ? derived.roles : ROLES
+  return structuredClone({ version: 1, taskTypes, roles, teamTemplates: TEAM_TEMPLATES,
+    blockedModels: config.blockedModels ?? [], maxWorkersPerRound: config.maxWorkersPerRound ?? DEFAULT_MAX_WORKERS_PER_ROUND,
+    presetsSource: presetData.exists ? presetData.path : '',
+    presetsError: presetData.error ?? '' })
 }
