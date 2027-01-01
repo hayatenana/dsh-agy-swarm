@@ -232,6 +232,23 @@ test('RunningSubagentsDock hides when inactive or inside subagent session, and s
   assert.equal(ui.findAll(idleTree, node => node.props?.className === 'agy-running-dock-label-base')[0].props.children[0], 'dock.active:count=1')
 })
 
+test('RunningSubagentsDock shows a running CLI member without opening a child session', () => {
+  const ui = createDockHarness({ onScreen: 'root-1' })
+  const board = sampleBoard()
+  board.members.find(m => m.name === 'core-engine').route = { executor: 'codex' }
+  const props = { session: { sessionId: 'root-1' }, useProjection: () => board }
+  const trigger = ui.findAll(ui.render(props, true), node => node.props?.className?.includes('agy-running-dock-trigger'))[0]
+  trigger.props.onClick()
+  const tree = ui.render(props)
+  const cli = ui.findAll(tree, node => node.props?.['data-member'] === 'core-engine')[0]
+  assert.equal(cli.props['aria-disabled'], true)
+  assert.equal(cli.props.title, 'member.session.cli')
+  cli.props.onClick()
+  assert.deepEqual(ui.resourceCalls, [])
+  assert.deepEqual(ui.sessionCalls, [])
+  assert.equal(ui.findAll(tree, node => node.props?.className === 'agy-running-dock-mainbtn').length, 2)
+})
+
 test('RunningSubagentsDock expands, collapses on Escape, and jumps to subagentchat or main view', () => {
   const ui = createDockHarness({ onScreen: 'root-1' })
   const board = sampleBoard()

@@ -24,7 +24,7 @@ vm.runInContext(`${source.slice(start + startMarker.length, end)}\nglobalThis.pu
   unwrapRemoteResult, descriptorsFor, argsCodec, isRoundWrite, createComposerDraftBook, briefVersion, createWorker, createRule, isPlainObject, stableJson, text,
   LIMITS, missingRouteField, normalizeConfig, cleanConfig, validateConfig, parseKeywords, utf8Length, moveItem,
   prepareOptions, buildRule, addTeamRule, findMatchingTeam, teamSelectionKey, commonWorkerRoute, updateRuleTaskTypes, withWorkerRole, uniqueAlias, withConfigurationMetadata,
-  normalizeExecutor, isCliRoute, fallbackExecutors, normalizeExecutors, formatRouteLabel, formatRoutePrimaryLabel, mergeWorkerRoute, firstWorkerRoute,
+  cliRouteFields, cliCatalogKey, normalizeExecutor, isCliRoute, canOpenChildSession, canTellMember, fallbackExecutors, normalizeExecutors, formatRouteLabel, formatRoutePrimaryLabel, mergeWorkerRoute, firstWorkerRoute,
   commandBoardId, boardStats, filterPosts, buildGraph, recordedVerdict, reviewOf, nextRoundAction,
   browserStorage, normalizeWhaleTab, whaleTabStorageKey, readWhaleTab, writeWhaleTab,
   WHALE_SIDE_TAB,
@@ -1841,7 +1841,7 @@ test('structural avatars stay special and route-less members inherit the coordin
   assert.ok(source.includes("'avatar.inherited': \`Inherits coordinator model ({model})\`"))
   // 协调者无模型时传 0 号兜底；模型匹配在 normalizeSeed 里优先于数字种子（0.8.10 的真实缺陷）。
   assert.ok(source.includes('const seed = coordinator ? 0 : name'), 'Avatar must pass the raw name so model mapping runs')
-  assert.ok(source.includes('h(Avatar, { name: role?.label || worker.name, role: \`worker\`, small: true, model: worker.model })'),
+  assert.ok(source.includes('h(Avatar, { name: role?.label || worker.name, role: \`worker\`, small: true, model: worker.cliModel || worker.model })'),
     'settings worker rows preview the avatar of the selected model')
   assert.equal((source.match(/\.\.\.avatarModelProps\(/g) || []).length, 6,
     'graph nodes, discussion avatars, evidence cards, running dock, the assistant card and the overview team card must share the effective model resolver')
@@ -1867,6 +1867,16 @@ test('structural avatars stay special and route-less members inherit the coordin
     'route-less member SVG is byte-identical to the coordinator model character')
   assert.notEqual(expected, legacyNameHash, 'this regression assertion must reject the old name-hash avatar')
   assert.equal(inherited.props.title, '@verifier-2 · avatar.inherited')
+
+  for (const cliModel of ['gpt-6-luna', undefined]) {
+    const cliMember = { ...member, route: { executor: 'codex', cliModel } }
+    const cliDiscussion = ui.render(ui.components.DiscussionAvatar, {
+      member: cliMember, name: member.name, role: member.role, board,
+    }, true)
+    const cliNode = ui.findAll(cliDiscussion, node => node.type === ui.components.Avatar)[0]
+    assert.equal(cliNode.props.model, cliModel)
+    assert.equal(cliNode.props.inherited, false, 'CLI members never borrow the coordinator model')
+  }
 
   const explicitMember = { ...member, route: { model: 'moma/deepseek-latest-flash' } }
   const explicitDiscussion = ui.render(ui.components.DiscussionAvatar, {
@@ -3563,6 +3573,37 @@ test('boardStats and the settings narrator switch keep the narrator out of deliv
   await ui.flush()
   assert.equal(ui.findAll(ui.tree, node => node.props?.label === 'settings.narrator')[0].props.checked, true,
     'toggling the switch updates the draft')
+})
+
+test('a paused CLI member keeps public actions without a private chat or resume button', () => {
+  const ui = createSessionHarness()
+  const member = { id: 'cli', name: 'coder', role: 'worker', route: { executor: 'codex' },
+    state: 'paused', started: true, fault: 'timeout', brief: 'Read seed.txt.', cursor: 1, report: 0, verdict: 'pending' }
+  const board = { id: 'round', phase: 'active', objective: 'Read a file', posts: [], members: [
+    { id: 'root', name: 'coordinator', role: 'coordinator', state: 'working' },
+    { ...member, id: 'native', name: 'helper', route: { executor: 'dsh' } }, member,
+  ] }
+  assert.equal(pure.memberBlockInfo(board, member).canRecover, false)
+  assert.equal(pure.nextRoundAction(board, [member], pure.indexHistory(board)).key, 'cliPaused')
+  const avatar = ui.render(ui.components.DiscussionAvatar, {
+    member, name: member.name, board, onOpenSession: () => assert.fail('opened a nonexistent session'),
+  }, true)
+  assert.equal(avatar.props['aria-disabled'], true)
+  assert.equal(avatar.props.title, 'member.session.cli')
+  avatar.props.onClick()
+  const card = ui.render(ui.components.MemberCard, { member, board, names: {}, onRecover: assert.fail }, true)
+  assert.match(flattenText(card), /member\.revise/)
+  assert.doesNotMatch(flattenText(card), /member\.tell/)
+  const block = ui.findAll(card, node => node.type?.name === 'MemberBlock')[0]
+  const info = flattenText(ui.render(block.type, block.props, true))
+  assert.match(info, /session\.next\.cliPaused/)
+  assert.doesNotMatch(info, /member\.recover/)
+  const editor = ui.render(ui.components.Composer, {
+    board, draftBook: pure.createComposerDraftBook(), mode: 'tell', target: member.id,
+  }, true)
+  const options = ui.findAll(editor, node => node.type === 'option')
+  assert.deepEqual(options.map(node => node.props.value), ['', 'root', 'native'])
+  assert.equal(ui.findAll(editor, node => node.props?.className === 'agy-composer-send')[0].props.disabled, true)
 })
 
 test('a paused narrator renders a member block with a working resume button', () => {

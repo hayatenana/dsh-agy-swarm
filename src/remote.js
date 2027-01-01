@@ -3,6 +3,8 @@ import { isDeepStrictEqual } from 'node:util'
 import { byName, message, nonblank, note, revise } from './board.js'
 import { LIMITS, copyConfig, normalizeConfig } from './config.js'
 import { configurationOptions } from './options.js'
+import { probeCodex } from './cli-codex.js'
+import { probeGrok } from './cli-grok.js'
 import { waitWithSignal } from './abort.js'
 
 const isPlainObject = value => {
@@ -12,12 +14,15 @@ const isPlainObject = value => {
 }
 const snapshot = board => ({ board: structuredClone(board) })
 
-// 本轮 CLI 调用层是 Mock 预览：两个执行器始终可选，但绝不代表真实 codex/agy 已安装或登录。
+// 只探测本机二进制，不查登录。
 // 新数组每次返回，调用方修改 options.executors 不会污染后续请求。
-function mockExecutors() {
+function cliExecutors() {
+  const codex = probeCodex()
+  const grok = probeGrok()
   return [
-    { id: 'codex', label: 'Codex CLI（Mock）', available: true, mock: true },
+    { id: 'codex', label: 'Codex CLI', available: codex.available, mock: false, reason: codex.reason || undefined },
     { id: 'agy', label: 'agy CLI（Mock）', available: true, mock: true },
+    { id: 'grok', label: 'Grok CLI', windows: process.platform === 'win32', available: grok.available, mock: false, reason: grok.reason || undefined },
   ]
 }
 
@@ -139,7 +144,7 @@ export class SwarmRemote {
 
   async options(args) {
     argsOf(args, [])
-    const options = { ...configurationOptions(this.getConfig()), executors: mockExecutors() }
+    const options = { ...configurationOptions(this.getConfig()), executors: cliExecutors() }
     if (typeof this.ctx.llm?.listProviders !== 'function') return { ...options, providers: [], providerError: 'The Host LLM catalog is unavailable.' }
     try {
       const providers = await waitWithSignal(this.rt.lifetime.signal, () => this.ctx.llm.listProviders())
@@ -152,7 +157,12 @@ export class SwarmRemote {
   }
 
   async models(args) {
-    argsOf(args, ['provider'])
+    argsOf(args, ['provider', 'executor'])
+    if ('executor' in args) {
+      if ('provider' in args) throw new Error('Choose either provider or executor.')
+      if (args.executor !== 'codex' && args.executor !== 'grok') throw new Error('Expected a codex or grok executor.')
+      return structuredClone(await this.rt.cliCatalog(args.executor))
+    }
     const provider = text(args.provider, 'provider', 128)
     if (typeof this.ctx.llm?.listModels !== 'function') throw new Error('The Host LLM catalog is unavailable.')
     const models = await waitWithSignal(this.rt.lifetime.signal, () => this.ctx.llm.listModels(provider))

@@ -24,7 +24,7 @@ function harness(options = {}) {
   }
   ctx.get = name => name === 'workingDirectory' ? { get: () => options.cwd ?? process.cwd() } : undefined
   const rt = {
-    closed: false,
+    closed: false, assertCliReady() {},
     locate(agent) {
       if (agent !== root) return undefined
       return { root, board: activeBoard, member: activeBoard.members.find(member => member.id === root.id) }
@@ -122,7 +122,7 @@ test('mixed, unknown and missing route fields are rejected before any publish', 
   await assert.rejects(mixed.execute('swarm_assign', { workers: [worker({ route: { executor: 'agy', reasoningEffort: 'high' } })] }),
     /executor=agy cannot be combined with provider\/model\/reasoningEffort/)
   await assert.rejects(mixed.execute('swarm_assign', { workers: [worker({ route: { executor: 'gpt' } })] }),
-    /must be one of (\['dsh', 'codex', 'agy'\]|-?)|Unknown CLI executor/)
+    /must be one of (\['dsh', 'codex', 'agy', 'grok'\]|-?)|Unknown CLI executor/)
   await assert.rejects(mixed.execute('swarm_assign', { workers: [worker({ route: { executor: 'Codex' } })] }),
     /must be one of|Unknown CLI executor/)
   await assert.rejects(mixed.execute('swarm_assign', { workers: [worker({ route: { reasoningEffort: 'high' } })] }),
@@ -203,4 +203,20 @@ test('legacy DSH swarm_assign behavior is unchanged: explicit routes validate, r
   assert.equal(planned.routeOrigin, 'inherited')
   assert.deepEqual(inherited.calls.validateRoute, [])
   assert.equal(inherited.calls.resolveDefaultRoute, 1)
+})
+
+test('a CLI proposal applies only to matching names and roles, and explicit routes replace it', async () => {
+  const f = harness()
+  const route = { executor: 'codex', cliModel: 'sol', cliReasoningEffort: 'high' }
+  f.getBoard().posts.push({ from: 'coordinator', kind: 'post', cliCandidates: [
+    { name: 'alice', role: 'worker', route }, { name: 'bob', role: 'worker', route }, { name: 'eve', role: 'auditor', route },
+  ] })
+  const explicit = { executor: 'grok', cliReasoningEffort: 'medium' }
+  await f.execute('swarm_assign', { workers: [
+    { name: 'alice', brief: 'First' }, { name: 'bob', brief: 'Second', route: explicit }, { name: 'eve', brief: 'Third' },
+  ] })
+  const assigned = name => f.calls.publish[0].add.find(member => member.name === name).route
+  assert.deepEqual(assigned('alice'), route)
+  assert.deepEqual(assigned('bob'), explicit)
+  assert.deepEqual(assigned('eve'), { provider: 'test', model: 'base' })
 })

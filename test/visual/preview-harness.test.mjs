@@ -725,6 +725,8 @@ test('real Edge reverse mention badges never collide on a minimal board, fullscr
       assertClean(await evaluate(probe), 'mentions-1100')
       await evaluate(`document.querySelector('[aria-label="全屏"]').click()`);
       await waitUntil(`document.querySelector('.agy-graph-card.is-fullscreen') || document.fullscreenElement`);
+      // Edge can enter native fullscreen before React handles fullscreenchange.
+      await waitUntil(`Boolean(document.querySelector('[aria-label="退出全屏"]'))`);
       await waitUntil(`document.querySelectorAll('.agy-graph-post-badge').length === 4`);
       assertClean(await evaluate(probe), 'mentions-1100-fullscreen')
       await evaluate(`document.querySelector('[aria-label="退出全屏"]').click()`);
@@ -1367,3 +1369,64 @@ test('real Edge creates, saves and reopens an inherited team with no Provider se
     assert.equal(result.metrics.previewError, '');
   }
 });
+
+test('real Edge saves and reopens independent CLI models and filters per-model effort', {
+  skip: process.env.SWARM_PREVIEW_BROWSER_TEST === '1' ? false : 'Set SWARM_PREVIEW_BROWSER_TEST=1 to run real Edge checks.',
+  timeout: 60000,
+}, async () => {
+  let stored = normalizeConfig({ rules: [{ id: 'cli', name: 'CLI', keywords: ['test'], taskTypes: ['frontend'],
+    workers: ['first', 'second'].map(name => ({ name, brief: 'Check ' + name, executor: 'codex' })) }] })
+  for (const reopen of [false, true]) {
+    const result = await capturePreview({
+      html: await browserHtml('normal', 15000, 'settings', true, false, data => {
+        data.config = stored
+        data.options.cliModels = {
+          codex: { executor: 'codex', efforts: ['low', 'high'], models: [
+            { id: 'sol', efforts: ['low', 'high'] }, { id: 'luna', efforts: ['low'] },
+          ] },
+          grok: { executor: 'grok', efforts: ['low', 'medium', 'high', 'xhigh'], models: [{ id: 'grok-one' }] },
+        }
+      }),
+      edgePath: findEdge(), viewport: { width: 880, height: 780 }, page: 'settings',
+      probe: async ({ evaluate, waitUntil }) => {
+        const field = path => `document.querySelector('[data-field-path="${path}"]')`
+        const first = 'rules.0.workers.0.', second = 'rules.0.workers.1.'
+        const change = async (path, next) => {
+          await waitUntil(`Array.from(${field(path)}?.options ?? []).some(o => o.value === '${next}')`)
+          await evaluate(`(() => {const e = ${field(path)}; e.value = '${next}'; e.dispatchEvent(new Event('change', { bubbles: true }))})()`)
+          await waitUntil(`${field(path)}?.value === '${next}'`)
+        }
+        await waitUntil(`${field(first + 'cliModel')}?.options.length === 3`)
+        if (!reopen) {
+          assert.equal(await evaluate(field(first + 'cliModel') + '.selectedOptions[0].textContent'), '本机默认')
+          await change(first + 'cliModel', 'sol')
+          await change(first + 'cliReasoningEffort', 'high')
+          await change(second + 'cliReasoningEffort', 'high')
+          await change(second + 'cliModel', 'luna')
+          assert.equal(await evaluate(field(second + 'cliReasoningEffort') + '.value'), '')
+          assert.equal(await evaluate(field(second + 'cliReasoningEffort') + '.options.length'), 2)
+          await change('verifierRoute.executor', 'grok')
+          await change('verifierRoute.cliReasoningEffort', 'medium')
+          const save = "document.querySelector('.agy-savebar .agy-btn.primary')"
+          await waitUntil('!' + save + '.disabled')
+          await evaluate(save + '.click()')
+          await waitUntil("window.__remoteEvents.some(event => event.name === 'saveConfig' && event.type === 'resolved')")
+          stored = normalizeConfig(await evaluate("window.__remoteEvents.find(event => event.name === 'saveConfig' && event.type === 'call').payload.config"))
+          assert.deepEqual(stored.verifierRoute, { executor: 'grok', cliReasoningEffort: 'medium' })
+          assert.equal('cliReasoningEffort' in stored.rules[0].workers[1], false)
+        }
+        assert.equal(await evaluate(field(first + 'cliModel') + '.value'), 'sol')
+        assert.equal(await evaluate(field(first + 'cliReasoningEffort') + '.value'), 'high')
+        assert.equal(await evaluate(field(second + 'cliModel') + '.value'), 'luna')
+        assert.equal(await evaluate(field('verifierRoute.cliReasoningEffort') + '.value'), 'medium')
+        assert.equal(await evaluate("window.__remoteEvents.filter(e => e.type === 'call' && e.name === 'models' && e.payload.executor === 'codex').length"), 1)
+        if (reopen) {
+          await change(first + 'executor', 'grok')
+          assert.equal(await evaluate(field(first + 'cliModel') + '.value'), '')
+          assert.equal(await evaluate(field(first + 'cliReasoningEffort') + '.value'), '')
+        }
+      },
+    })
+    assert.equal(result.metrics.previewError, '')
+  }
+})

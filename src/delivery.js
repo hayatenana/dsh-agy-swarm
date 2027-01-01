@@ -49,6 +49,8 @@ function pendingForMember(board, member) {
 
 function canResume(board, member, pending) {
   if (board.phase !== 'active' || !['worker', 'verifier', 'auditor', 'narrator'].includes(member.role)) return false
+  // A CLI delivery is one-shot. A new public instruction starts a new run.
+  if (member.route?.executor && member.route.executor !== 'dsh') return false
   if (member.state === 'paused') return true
   return member.state === 'waiting' && pending.length > 0
 }

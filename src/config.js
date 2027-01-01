@@ -1,12 +1,14 @@
 import { randomUUID } from 'node:crypto'
+import { cliSelection } from './cli-models.js'
+import { CLI_PERMISSIONS } from './cli-mock.js'
 import { validAlias } from './alias.js'
 import { DEFAULT_MAX_WORKERS_PER_ROUND, DEFAULT_QUIET_MS, LIMITS, blockedModelKey,
   missingRouteField, sanitizeDisplayName } from './config-policy.js'
 
-// CLI 执行方式（executor）维度：dsh 是缺省执行路径，不写入路由；codex/agy 是 CLI 路由。
+// CLI 执行方式（executor）维度：dsh 是缺省执行路径，不写入路由；codex/agy/grok 是 CLI 路由。
 // 注意：不要把这些判定放进 config-policy.js —— 它会被 tools/sync-wire.mjs 原样内嵌进
 // lib/client.js，改动会让未同步的 client 在 npm run check 里报 stale；那不属于本切片。
-const CLI_EXECUTORS = Object.freeze(['codex', 'agy'])
+const CLI_EXECUTORS = Object.freeze(['codex', 'agy', 'grok'])
 const isCliExecutor = value => typeof value === 'string' && CLI_EXECUTORS.includes(value)
 const isCliRoute = route => route !== null && typeof route === 'object' && isCliExecutor(route.executor)
 
@@ -21,6 +23,10 @@ function text(value, field, max, required = true) {
   if (required && !result) fail(`${field} requires text.`)
   if (result.length > max) fail(`${field} exceeds ${max} characters.`)
   return result
+}
+
+function selection(executor, input, field) {
+  try { return cliSelection(executor, input) } catch (error) { fail(`${field}: ${error.message}`) }
 }
 
 function array(value, field, max) {
@@ -47,10 +53,10 @@ function optionalText(target, key, value, field, max) {
  */
 function executorField(value, field) {
   if (value === undefined || value === null) return ''
-  if (typeof value !== 'string') fail(`${field} must be one of dsh, codex or agy.`)
+  if (typeof value !== 'string') fail(`${field} must be one of dsh, codex, agy or grok.`)
   const executor = value.trim()
   if (!executor || executor === 'dsh') return ''
-  if (!isCliExecutor(executor)) fail(`${field} must be one of dsh, codex or agy.`)
+  if (!isCliExecutor(executor)) fail(`${field} must be one of dsh, codex, agy or grok.`)
   return executor
 }
 
@@ -80,12 +86,13 @@ function normalizeWorker(input, path) {
     const value = nestedRoute[key]
     return value !== undefined && value !== null && value !== '' && String(value).trim() !== ''
   })
+  const overrides = selection(executor, { ...nestedRoute, ...input }, path)
   let routeFields
   if (executor) {
     if (provider || model || reasoningEffort || nestedMixed) {
       fail(`${path}: executor "${executor}" cannot be combined with provider, model or reasoningEffort. Use either a CLI executor or a DSH route.`)
     }
-    routeFields = { executor }
+    routeFields = { executor, ...overrides }
   } else {
     const missing = missingRouteField({ provider, model, reasoningEffort })
     if (missing === 'provider' || missing === 'model') fail(`${path}: provider and model must either both be set or both be empty to inherit the coordinator.`)
@@ -123,6 +130,7 @@ function normalizeRoleRoute(value, field, blockedModels) {
   const reasoningEffort = value.reasoningEffort === undefined || value.reasoningEffort === null ? undefined
     : text(value.reasoningEffort, `${field}.reasoningEffort`, LIMITS.reasoningEffort, false)
   const executor = executorField(value.executor, `${field}.executor`)
+  const overrides = selection(executor, value, field)
   if (executor) {
     if (provider || model || reasoningEffort) {
       fail(`${field}: executor "${executor}" cannot be combined with provider, model or reasoningEffort. Use either a CLI executor or a DSH route.`)
@@ -130,7 +138,7 @@ function normalizeRoleRoute(value, field, blockedModels) {
     if (field === 'narratorRoute') {
       fail(`${field}: Only worker, verifier and auditor can use a CLI executor; narratorRoute only accepts a DSH route.`)
     }
-    return { executor }
+    return { executor, ...overrides }
   }
   const missing = missingRouteField({ provider, model, reasoningEffort })
   if (missing === 'provider' || missing === 'model') {
@@ -218,6 +226,20 @@ export function normalizeConfig(input) {
   })
   for (const group of groups) if (workerNames.has(group)) fail(`group collides with worker name: ${group}`)
   const config = { quietMs, autoAssign, narrator, blockedModels, maxWorkersPerRound, rules }
+  if (input.cliPermission !== undefined) {
+    if (!CLI_PERMISSIONS.includes(input.cliPermission)) fail('Invalid cliPermission.')
+    config.cliPermission = input.cliPermission
+  }
+  if (input.cliTimeoutMs !== undefined) {
+    if (!Number.isSafeInteger(input.cliTimeoutMs) || input.cliTimeoutMs < 1 || input.cliTimeoutMs > 86400000) {
+      fail('cliTimeoutMs must be an integer from 1 to 86400000.')
+    }
+    config.cliTimeoutMs = input.cliTimeoutMs
+  }
+  if (input.allowUnsandboxedGrok !== undefined) {
+    if (typeof input.allowUnsandboxedGrok !== 'boolean') fail('allowUnsandboxedGrok must be boolean.')
+    config.allowUnsandboxedGrok = input.allowUnsandboxedGrok
+  }
   for (const field of ['narratorRoute', 'verifierRoute', 'auditorRoute']) {
     const route = normalizeRoleRoute(input[field], field, blockedModels)
     if (route) config[field] = route
@@ -287,7 +309,7 @@ export function resolveAutoAssignment(input, objective) {
     // 显示名只是 UI 标签，但必须随规则候选名单一起带进提案，否则规则候选成员
     // 永远只剩 @别名（0.7.0 的 displayName 只覆盖了显式 swarm_assign，这里补上）。
     ...(worker.displayName && { displayName: worker.displayName }),
-    ...(worker.executor ? { route: { executor: worker.executor } } : worker.provider ? { route: {
+    ...(worker.executor ? { route: { executor: worker.executor, ...cliSelection(worker.executor, worker) } } : worker.provider ? { route: {
       provider: worker.provider,
       model: worker.model,
       ...(worker.reasoningEffort && { reasoningEffort: worker.reasoningEffort }),

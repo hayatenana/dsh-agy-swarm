@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { spawnSync } from 'node:child_process'
+import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import test from 'node:test'
@@ -137,21 +137,47 @@ test('R7 strict release mode fails when a supported channel has no runtime', () 
 const API_PUSH = fileURLToPath(new URL('../../tools/api-push.mjs', import.meta.url))
 const REPO_ROOT = fileURLToPath(new URL('../../', import.meta.url))
 
-test('api-push dry-run plans the current commit without credentials or network', () => {
+test('api-push dry-run plans the current commit without credentials or network', t => {
   const env = { ...process.env }
   for (const name of ['GITHUB_TOKEN', 'GH_TOKEN']) delete env[name]
-  const run = spawnSync(process.execPath, [API_PUSH, '--dry-run'], { encoding: 'utf8', env, cwd: REPO_ROOT })
+  // Keep the actual HEAD and a controlled origin, even on a fork or a local checkout.
+  const repo = mkdtempSync(join(tmpdir(), 'whale-dry-run-'))
+  t.after(() => rmSync(repo, { recursive: true, force: true }))
+  execFileSync('git', ['clone', '--local', '--shared', '--no-checkout', '-q', REPO_ROOT, repo])
+  execFileSync('git', ['remote', 'set-url', 'origin', 'git@github.com:tigaly/dsh-agy-swarm.git'], { cwd: repo })
+  const run = spawnSync(process.execPath, [API_PUSH, '--dry-run'], { encoding: 'utf8', env, cwd: repo })
   assert.equal(run.status, 0, run.stderr)
   const plan = JSON.parse(run.stdout)
   const head = spawnSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8', cwd: REPO_ROOT }).stdout.trim()
   const parent = spawnSync('git', ['rev-parse', 'HEAD^'], { encoding: 'utf8', cwd: REPO_ROOT }).stdout.trim()
   assert.equal(plan.mode, 'dry')
+  assert.equal(plan.remote, 'git@github.com:tigaly/dsh-agy-swarm.git')
   assert.equal(plan.commit, head)
   assert.equal(plan.parent, parent)
   assert.equal(plan.owner, 'tigaly')
   assert.equal(plan.name, 'dsh-agy-swarm')
   assert.ok(plan.files.length > 0, 'a commit must change at least one file')
   assert.equal(plan.tag, null)
+})
+
+test('api-push preserves literal paths on a fork with Git quoting enabled', t => {
+  const repo = mkdtempSync(join(tmpdir(), 'whale-fork-'))
+  t.after(() => rmSync(repo, { recursive: true, force: true }))
+  const git = (...args) => execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.invalid',
+    '-c', 'commit.gpgSign=false', ...args], { cwd: repo, stdio: 'pipe' })
+  git('init', '-q')
+  git('remote', 'add', 'origin', 'https://github.com/example-fork/renamed.git')
+  git('config', 'core.quotePath', 'true')
+  git('commit', '--allow-empty', '-qm', 'initial')
+  const paths = [' leading space.txt', '--help', '功能 TODO.md']
+  if (process.platform !== 'win32') paths.push('new\nline.txt', ':literal')
+  for (const path of paths) writeFileSync(join(repo, path), 'hello')
+  git('add', '.')
+  git('commit', '-qm', 'literal file names')
+  const plan = JSON.parse(execFileSync(process.execPath, [API_PUSH, '--dry-run'], { cwd: repo, encoding: 'utf8' }))
+  assert.equal(plan.owner, 'example-fork')
+  assert.equal(plan.name, 'renamed')
+  assert.deepEqual(plan.files.sort(), paths.sort())
 })
 
 test('api-push parses flags, accepts ssh and https remotes, and rejects unknown options', async () => {

@@ -100,10 +100,11 @@ export function collectLocal({ repo, commit = `HEAD`, tag = `` }) {
   // 接受 parents 数组，树则以第一父为 base 重建。根提交没有父提交、无法算 base_tree，仍然拒绝。
   if (!tree || parents.length < 1) throw new Error(`只支持有父提交的提交: ${commitSha} (parents=${parents.length})`)
   const [parent] = parents
-  const changed = git(dir, 'diff', '--name-only', parent, commitSha).trim().split(`\n`).filter(Boolean)
+  // NUL delimiters keep non-ASCII names, spaces and embedded newlines verbatim.
+  const changed = git(dir, 'diff', '--name-only', '-z', parent, commitSha, '--').split('\0').filter(Boolean)
   if (!changed.length) throw new Error(`提交 ${commitSha} 相对父提交没有文件改动`)
   const files = changed.map(path => {
-    const [mode, type, sha] = git(dir, 'ls-tree', commitSha, path).split(/\s+/)
+    const [mode, type, sha] = git(dir, '--literal-pathspecs', 'ls-tree', '-z', commitSha, '--', path).split(/\s+/)
     if (type !== `blob`) throw new Error(`${path} 不是普通文件 (type=${type})`)
     return { path, mode, sha, bytes: gitRaw(dir, 'cat-file', 'blob', `${commitSha}:${path}`).length }
   })

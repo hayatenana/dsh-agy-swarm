@@ -22,7 +22,7 @@ vm.runInContext(`${source.slice(start + startMarker.length, end)}\nglobalThis.pu
   unwrapRemoteResult, descriptorsFor, argsCodec, isRoundWrite, createComposerDraftBook, briefVersion, createWorker, createRule, isPlainObject, stableJson, text,
   LIMITS, missingRouteField, normalizeConfig, cleanConfig, validateConfig, parseKeywords, utf8Length, moveItem,
   prepareOptions, buildRule, addTeamRule, findMatchingTeam, teamSelectionKey, commonWorkerRoute, updateRuleTaskTypes, withWorkerRole, uniqueAlias, withConfigurationMetadata,
-  normalizeExecutor, isCliRoute, fallbackExecutors, normalizeExecutors, formatRouteLabel, formatRoutePrimaryLabel, mergeWorkerRoute, firstWorkerRoute,
+  cliRouteFields, cliCatalogKey, normalizeExecutor, isCliRoute, canOpenChildSession, canTellMember, fallbackExecutors, normalizeExecutors, formatRouteLabel, formatRoutePrimaryLabel, mergeWorkerRoute, firstWorkerRoute,
   commandBoardId, boardStats, filterPosts, buildGraph, recordedVerdict, reviewOf, nextRoundAction,
   browserStorage, normalizeWhaleTab, whaleTabStorageKey, readWhaleTab, writeWhaleTab,
   WHALE_SIDE_TAB,
@@ -63,7 +63,7 @@ const snippet = source.slice(componentStart, componentEnd).replace(
   'return { SettingsPage, SessionPage, LivePanel, RunningSubagentsDock, CommandView, ModeRow, SidebarAction, SidebarMenuAction, TimelineOverview, EvidenceCards, AssistantCard, RouteFields, WorkerCard, RuleEditor, MemberCard }',
 )
 
-function createHarness(remoteCall = async () => { throw new Error('unused') }, language = 'zh') {
+function createHarness(remoteCall = async () => { throw new Error('unused') }, language = 'zh', confirm) {
   let hooks = [], cursor = 0, pendingEffects = [], tree
   const depsChanged = (a, b) => !a || !b || a.length !== b.length || a.some((value, index) => !Object.is(value, b[index]))
   const React = {
@@ -92,7 +92,7 @@ function createHarness(remoteCall = async () => { throw new Error('unused') }, l
   }
   const t = makeT(language)
   const factory = vm.runInNewContext(`(function(){${snippet}\nreturn createComponents})()`, {
-    console, ...pure, avatarSvg, monitorAvatarSvg, systemAvatarSvg, userAvatarSvg, crypto: globalThis.crypto, CustomEvent, setTimeout, clearTimeout,
+    console, confirm, ...pure, avatarSvg, monitorAvatarSvg, systemAvatarSvg, userAvatarSvg, crypto: globalThis.crypto, CustomEvent, setTimeout, clearTimeout,
   })
   const components = factory(React, t, remoteCall, () => {}, () => {})
   const findAll = (node, predicate, found = []) => {
@@ -249,11 +249,12 @@ test('mixed CLI/DSH fields and narrator CLI routes are rejected by client valida
 test('options prefer Host executors, localize Mock labels, and fall back for old hosts', () => {
   const base = configurationOptions()
   const fallbackZh = pure.prepareOptions({ ...base }, 'zh')
-  assert.deepEqual(Array.from(fallbackZh.executors, item => item.id), ['codex', 'agy'])
-  assert.deepEqual(Array.from(fallbackZh.executors, item => item.label), ['Codex CLI（Mock）', 'agy CLI（Mock）'])
-  assert.ok(fallbackZh.executors.every(item => item.available === true && item.mock === true))
+  assert.deepEqual(Array.from(fallbackZh.executors, item => item.id), ['codex', 'agy', 'grok'])
+  assert.deepEqual(Array.from(fallbackZh.executors, item => item.label), ['Codex CLI', 'agy CLI（Mock）', 'Grok CLI'])
+  assert.ok(fallbackZh.executors.filter(item => item.id === 'agy').every(item => item.available === true && item.mock === true))
+  assert.equal(fallbackZh.executors.find(item => item.id === 'grok').mock, false)
   const fallbackEn = pure.prepareOptions({ ...base }, 'en')
-  assert.deepEqual(Array.from(fallbackEn.executors, item => item.label), ['Codex CLI (mock)', 'agy CLI (mock)'])
+  assert.deepEqual(Array.from(fallbackEn.executors, item => item.label), ['Codex CLI', 'agy CLI (mock)', 'Grok CLI'])
 
   const custom = pure.prepareOptions({ ...base, executors: [
     { id: 'codex', available: false, mock: true, label: 'Codex CLI（Mock）' },
@@ -337,7 +338,7 @@ test('RouteFields shows Mock CLI options, emits executor-only routes, hides DSH 
   const executorSelect = select('verifierRoute.executor')
   assert.ok(executorSelect, 'execution-mode selector is rendered')
   assert.equal(executorSelect.props.value, '')
-  assert.deepEqual(optionLabels(executorSelect), ['普通模型（DSH）', 'Codex CLI（Mock）', 'agy CLI（Mock）'])
+  assert.deepEqual(optionLabels(executorSelect), ['普通模型（DSH）', 'Codex CLI', 'agy CLI（Mock）', 'Grok CLI'])
 
   // Choose Codex CLI: emitted value is { executor } only, and DSH inputs disappear.
   executorSelect.props.onChange('codex')
@@ -349,7 +350,7 @@ test('RouteFields shows Mock CLI options, emits executor-only routes, hides DSH 
   assert.equal(select('verifierRoute.reasoningEffort'), undefined, 'effort input is hidden for CLI')
   const cliSelect = select('verifierRoute.executor')
   assert.equal(cliSelect.props.value, 'codex')
-  assert.equal(cliSelect.props.hint, 'Mock 预览：仅模拟 CLI 调用，不会真实启动 Codex / agy；真实接入后续替换。', 'Mock preview hint is visible for CLI')
+  assert.match(cliSelect.props.hint, /启动本机 Codex CLI/)
 
   // Choose agy as well; still executor-only.
   cliSelect.props.onChange('agy')
@@ -380,7 +381,7 @@ test('RouteFields shows Mock CLI options, emits executor-only routes, hides DSH 
   const narratorExecutor = narrator.findAll(narratorTree, node => node.type?.name === 'RouteSelect' && node.props.path === 'narratorRoute.executor')[0]
   assert.equal(narratorExecutor, undefined, 'narrator shows no CLI executor selector')
   assert.equal(narrator.findAll(narratorTree, node => node.type?.name === 'RouteSelect' && Array.isArray(node.props.children) &&
-    node.props.children.some(child => child?.type === 'option' && (child.props.value === 'codex' || child.props.value === 'agy'))).length, 0)
+    node.props.children.some(child => child?.type === 'option' && (child.props.value === 'codex' || child.props.value === 'agy' || child.props.value === 'grok'))).length, 0)
   // A stale/illegal CLI narrator route stays visible as unavailable and can be switched back to DSH.
   narratorValue = { executor: 'codex' }
   narratorTree = narrator.renderWith(narrator.components.RouteFields, narratorProps())
@@ -391,14 +392,14 @@ test('RouteFields shows Mock CLI options, emits executor-only routes, hides DSH 
   assert.deepEqual({ ...narratorValue }, { provider: '', model: '', reasoningEffort: '' })
   narrator.unmount()
 
-  // Old Host options without executors: RouteFields falls back to built-in codex/agy Mock options.
+  // Old Host options without executors: RouteFields falls back to built-in executor options.
   const fallback = createHarness(async () => { throw new Error('unused') }, 'en')
   const fallbackTree = fallback.renderWith(fallback.components.RouteFields, {
     value: { provider: '', model: '', reasoningEffort: '' }, onChange() {}, providers: [], catalog: { models: {}, info: {} },
     loadModels() {}, loadModelInfo() {}, executors: undefined,
   }, true)
   const fallbackSelect = fallback.findAll(fallbackTree, node => node.type?.name === 'RouteSelect' && node.props.path === 'executor')[0]
-  assert.deepEqual(optionLabels(fallbackSelect), ['Standard model (DSH)', 'Codex CLI (mock)', 'agy CLI (mock)'])
+  assert.deepEqual(optionLabels(fallbackSelect), ['Standard model (DSH)', 'Codex CLI', 'agy CLI (mock)', 'Grok CLI'])
   fallback.unmount()
 })
 
@@ -419,8 +420,8 @@ test('settings page saves CLI role routes as {executor}, keeps DSH narrator, and
   assert.equal(narrator.props.allowCli, false)
   assert.equal(verifier.props.allowCli, true)
   assert.equal(auditor.props.allowCli, true)
-  assert.deepEqual(Array.from(verifier.props.executors, item => item.id), ['codex', 'agy'], 'old options fall back to codex/agy')
-  assert.deepEqual(Array.from(verifier.props.executors, item => item.label), ['Codex CLI（Mock）', 'agy CLI（Mock）'])
+  assert.deepEqual(Array.from(verifier.props.executors, item => item.id), ['codex', 'agy', 'grok'], 'old options fall back to known CLI executors')
+  assert.deepEqual(Array.from(verifier.props.executors, item => item.label), ['Codex CLI', 'agy CLI（Mock）', 'Grok CLI'])
 
   verifier.props.onChange({ executor: 'codex' }); ui.renderWith(ui.components.SettingsPage, {})
   auditor.props.onChange({ executor: 'agy' }); ui.renderWith(ui.components.SettingsPage, {})
@@ -467,13 +468,13 @@ test('rule editor applies a CLI team route to workers and saves executor-only wo
   const ruleElement = ui.component('RuleEditor')
   assert.ok(ruleElement, 'settings page renders the configured rule')
   const ruleProps = ruleElement.props
-  assert.deepEqual(Array.from(ruleProps.options.executors, item => item.id), ['codex', 'agy'], 'rule editor receives fallback executors')
+  assert.deepEqual(Array.from(ruleProps.options.executors, item => item.id), ['codex', 'agy', 'grok'], 'rule editor receives fallback executors')
 
   const editor = createHarness(remote, 'zh')
   let tree = editor.renderWith(editor.components.RuleEditor, ruleProps, true)
   const teamFields = () => editor.findAll(editor.tree, node => node.type?.name === 'RouteFields' && !node.props?.pathPrefix)[0]
   assert.deepEqual({ ...teamFields().props.value }, { provider: 'gateway', model: 'fast', reasoningEffort: 'max' })
-  assert.deepEqual(Array.from(teamFields().props.executors, item => item.id), ['codex', 'agy'])
+  assert.deepEqual(Array.from(teamFields().props.executors, item => item.id), ['codex', 'agy', 'grok'])
 
   teamFields().props.onChange({ executor: 'codex' })
   tree = editor.renderWith(editor.components.RuleEditor, ruleProps)
@@ -521,7 +522,7 @@ test('WorkerCard renders CLI routes as CLI: <executor> and switching routes clea
   assert.equal(harness.text(modelLine), 'CLI: agy')
   const workerFields = harness.findAll(tree, node => node.type?.name === 'RouteFields')[0]
   assert.equal(workerFields.props.value.executor, 'agy')
-  assert.deepEqual(Array.from(workerFields.props.executors, item => item.id), ['codex', 'agy'])
+  assert.deepEqual(Array.from(workerFields.props.executors, item => item.id), ['codex', 'agy', 'grok'])
 
   // A DSH worker switched to CLI drops its old DSH fields in the emitted worker.
   let nextWorker = null
@@ -559,4 +560,76 @@ test('MemberCard displays CLI routes as CLI: <executor> instead of provider/mode
   assert.equal(node.props.title, 'gateway / fast · max', 'DSH display stays unchanged')
   assert.ok(harness.text(node).includes('fast'))
   harness.unmount()
+})
+
+test('CLI settings require confirmation for full access and Windows Grok, preserve timeout, and save resets', async () => {
+  let accepted = false, saved
+  const config = { ...legacyConfig(), cliTimeoutMs: 123000 }
+  const ui = createHarness(async (key, args) => {
+    if (key === 'options') return { ...configurationOptions(), executors: [{ id: 'grok', windows: true, mock: false }] }
+    if (key === 'config') return { config }
+    if (key === 'saveConfig') { saved = structuredClone(args.config); return { config: saved } }
+  }, 'zh', () => accepted)
+  ui.renderSettings()
+  const refresh = () => ui.flush(ui.components.SettingsPage, {})
+  await refresh()
+  const control = key => ui.findAll(ui.tree, node => node.props?.path === key)[0]
+  const enable = () => {
+    control('cliPermission').props.onChange('danger-full-access')
+    control('allowUnsandboxedGrok').props.children[0].props.onChange({ target: { checked: true } })
+  }
+  enable()
+  await refresh()
+  assert.equal(control('cliPermission').props.value, 'workspace-write')
+  assert.equal(control('allowUnsandboxedGrok').props.children[0].props.checked, false)
+  accepted = true
+  enable()
+  await refresh()
+  await ui.button('保存配置').props.onClick()
+  await refresh()
+  assert.equal(saved.cliPermission, 'danger-full-access')
+  assert.equal(saved.allowUnsandboxedGrok, true)
+  assert.equal(saved.cliTimeoutMs, 123000)
+  control('cliPermission').props.onChange('workspace-write')
+  control('allowUnsandboxedGrok').props.children[0].props.onChange({ target: { checked: false } })
+  await refresh()
+  await ui.button('保存配置').props.onClick()
+  assert.equal(saved.cliPermission, 'workspace-write')
+  assert.equal(saved.allowUnsandboxedGrok, false)
+  assert.ok(pure.validateConfig({ ...config, cliTimeoutMs: 0 }).some(issue => issue.path === 'cliTimeoutMs'))
+  ui.unmount()
+})
+
+test('team summaries distinguish CLI models and efforts and clearing does not leave hidden overrides', () => {
+  const a = { executor: 'codex', cliModel: 'sol', cliReasoningEffort: 'high' }
+  const b = { ...a, cliModel: 'luna' }
+  const c = { ...a, cliReasoningEffort: 'low' }
+  assert.equal(pure.commonWorkerRoute([a, b]).mixed, true)
+  assert.equal(pure.commonWorkerRoute([a, c]).mixed, true)
+  assert.deepEqual({ ...pure.commonWorkerRoute([a, a]).route }, a)
+  assert.equal(pure.formatRouteLabel(a), 'CLI: codex · sol · high')
+  for (const next of [{ executor: 'grok' }, { executor: 'codex' }, { provider: 'provider', model: 'model' }]) {
+    const worker = pure.mergeWorkerRoute(a, next)
+    assert.equal('cliModel' in worker, false)
+    assert.equal('cliReasoningEffort' in worker, false)
+  }
+})
+
+test('saved CLI choices survive catalog failures and can be cleared or retried', () => {
+  const ui = createHarness()
+  const value = { executor: 'codex', cliModel: 'last-model', cliReasoningEffort: 'high' }
+  const calls = [], changes = []
+  const catalog = { models: { [pure.cliCatalogKey('codex')]: { status: 'error' } }, info: {} }
+  const tree = ui.renderWith(ui.components.RouteFields, {
+    value, catalog, onChange: next => changes.push(next), providers: [], loadModels: (...args) => calls.push(args), loadModelInfo() {},
+  }, true)
+  const select = ui.findAll(tree, item => item.props?.path === 'cliModel')[0]
+  assert.equal(select.props.value, 'last-model')
+  assert.equal(select.props.disabled, false)
+  select.props.onChange('')
+  assert.deepEqual({ ...changes[0] }, { executor: 'codex', cliReasoningEffort: 'high' })
+  const retry = ui.findAll(tree, item => item.type?.name === 'Button')[0]
+  retry.props.onClick()
+  assert.equal(calls.at(-1)[0].executor, 'codex')
+  assert.equal(calls.at(-1)[1], true)
 })

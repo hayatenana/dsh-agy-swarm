@@ -1,9 +1,10 @@
-// Deterministic, in-process mock for the CLI executors (codex / agy).
+import { cliSelection } from './cli-models.js'
+
+// Deterministic, in-process mock for the CLI executors (codex / agy / grok).
 //
 // Nothing in this module spawns a process, touches the network, reads the
 // workspace or requires a login: it is the replaceable "invoke" layer behind
-// the runtime's CLI-member branch. A future real executor (one-shot external
-// provider) can be dropped in with the same contract:
+// the runtime's CLI-member branch. Grok and Codex use the same contract:
 //
 //   executor.invoke(request, signal) -> Promise<{ ok, finalText, exitCode, ... }>
 //
@@ -11,7 +12,7 @@
 // validates that text with parseCliResult() and writes the board only through
 // the existing board.js gates.
 
-export const CLI_EXECUTORS = Object.freeze(['codex', 'agy'])
+export const CLI_EXECUTORS = Object.freeze(['codex', 'agy', 'grok'])
 export const CLI_MOCK_MARKER = '[mock-cli]'
 export const CLI_PERMISSIONS = Object.freeze(['read-only', 'workspace-write', 'danger-full-access'])
 export const DEFAULT_CLI_PERMISSION = 'workspace-write'
@@ -23,10 +24,10 @@ const CHECK_KEYS = new Set(['command', 'result', 'output', 'evidenceRef'])
 const VERIFICATION_KEYS = new Set(['claim', 'method', 'command', 'observed', 'outcome'])
 
 export function isCliExecutor(value) {
-  return value === 'codex' || value === 'agy'
+  return value === 'codex' || value === 'agy' || value === 'grok'
 }
 
-/** True only for the frozen CLI route shape { executor: 'codex' | 'agy', ... }. */
+/** True only for the frozen CLI route shape { executor: 'codex' | 'agy' | 'grok', ... }. */
 export function isCliRoute(route) {
   return route !== null && typeof route === 'object' && !Array.isArray(route) && isCliExecutor(route.executor)
 }
@@ -43,19 +44,20 @@ export function assertCliRouteShape(route) {
   }
   const executor = route.executor
   if (!isCliExecutor(executor)) {
-    throw new Error(`Unknown CLI executor "${String(executor)}". Supported executors: codex, agy.`)
+    throw new Error(`Unknown CLI executor "${String(executor)}". Supported executors: codex, agy, grok.`)
   }
   const mixed = ['provider', 'model', 'reasoningEffort'].filter(key =>
     typeof route[key] === 'string' ? route[key].trim() !== '' : route[key] !== undefined && route[key] !== null)
   if (mixed.length) {
     throw new Error(`executor=${executor} cannot be combined with provider/model/reasoningEffort. Use either a CLI executor or a DSH route.`)
   }
+  cliSelection(executor, route)
   return executor
 }
 
 /**
  * Validate one member route supplied by tools/config: CLI routes normalize to
- * exactly { executor }, explicit-DSH markers are stripped, and DSH routes keep
+ * { executor, cliModel?, cliReasoningEffort? }, explicit-DSH markers are stripped, and DSH routes keep
  * their legacy { provider, model, reasoningEffort? } shape.
  */
 export function normalizeMemberRoute(route) {
@@ -64,29 +66,28 @@ export function normalizeMemberRoute(route) {
   const executor = route.executor
   if (executor !== undefined && executor !== null && executor !== '' && executor !== 'dsh') {
     assertCliRouteShape(route)
-    return { executor }
+    return { executor, ...cliSelection(executor, route) }
   }
+  cliSelection(executor, route)
   const out = {}
   if (route.provider !== undefined) out.provider = route.provider
   if (route.model !== undefined) out.model = route.model
   if (typeof route.reasoningEffort === 'string' && route.reasoningEffort.trim() !== '') out.reasoningEffort = route.reasoningEffort
   if (!out.provider || !out.model) {
     if (out.reasoningEffort) throw new Error('reasoningEffort requires an explicit provider and model.')
-    throw new Error('Supply provider and model for a DSH route, or executor "codex"/"agy" for a CLI route.')
+    throw new Error('Supply provider and model for a DSH route, or executor "codex"/"agy"/"grok" for a CLI route.')
   }
   return out
 }
 
 /**
- * Availability preflight for a CLI executor. In this build both executors are
- * served by the deterministic mock, so availability never depends on a local
- * binary or login state.
+ * Validate the executor id. Runtime preflight checks installed binaries.
  */
 export function assertCliAvailable(executor) {
   if (!isCliExecutor(executor)) {
-    throw new Error(`Unknown CLI executor "${String(executor)}". Supported executors: codex, agy.`)
+    throw new Error(`Unknown CLI executor "${String(executor)}". Supported executors: codex, agy, grok.`)
   }
-  return { executor, available: true, mock: true }
+  return { executor, available: true, mock: executor === 'agy' }
 }
 
 function abortError(signal) {
@@ -143,11 +144,11 @@ export function mockReportFor(member, executor) {
   }
 }
 
-/** The pending worker report this verifier is responsible for (highest report number wins). */
+/** The pending worker report this verifier is responsible for (oldest pending first). */
 export function pendingVerificationTarget(board, verifierName) {
   const workers = (board?.members ?? []).filter(member => member.role === 'worker' && member.reviewer === verifierName
     && member.state !== 'killed' && member.report > 0 && member.verdict === 'pending')
-  return workers.sort((a, b) => b.report - a.report)[0] ?? null
+  return workers.sort((a, b) => a.report - b.report)[0] ?? null
 }
 
 /** Deterministic verifier review payload against the current pending report. */
@@ -190,7 +191,7 @@ function envDelay() {
  *   - gate:    optional Promise awaited before producing output (cancellable by signal)
  *   - runId:   optional fixed run id (diagnostic only)
  *
- * A real executor for codex/agy can replace this object at the runtime seam
+ * Tests can replace all local executors with this object at the runtime seam
  * (new SwarmRuntime(ctx, projection, quietMs, appendRecord, getConfig, { cliMock })).
  */
 export function createCliMock(options = {}) {
@@ -370,7 +371,7 @@ function scanObjects(text) {
         if (depth === 0) { end = i; break }
       }
     }
-    if (end < 0) continue
+    if (end < 0) break
     try {
       const value = JSON.parse(text.slice(start, end + 1))
       if (isObject(value)) out.push(value)
@@ -405,6 +406,7 @@ function extractCandidates(text) {
  */
 export function parseCliResult(text, options = {}) {
   const normalized = String(text ?? '').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim()
+  if (normalized.length > 256 * 1024) throw new CliResultError('CLI answer exceeds the size limit')
   if (!normalized) throw new CliResultError('the final answer was empty')
   const candidates = extractCandidates(normalized)
   const valid = []

@@ -158,6 +158,7 @@ window.__ModuleLoader__ = {
     let result;
     if (name === 'config') result = { config: copy(data.config) };
     else if (name === 'options') result = copy(data.options);
+    else if (name === 'models' && payload.executor) result = copy(data.options.cliModels?.[payload.executor] || { executor: payload.executor, models: [], efforts: [] });
     else if (name === 'models') result = copy(data.options.providerModels[payload.provider] || { provider: payload.provider, models: [] });
     else if (name === 'modelInfo') result = { efforts: (data.options.reasoningEfforts || []).map((id) => ({ id, name: id, description: id })), defaultEffort: data.options.currentSettings.reasoningEffort };
     else if (name === 'saveConfig') result = { config: copy(payload.config) };

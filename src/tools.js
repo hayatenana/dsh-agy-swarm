@@ -1,3 +1,4 @@
+import { resolve } from 'node:path'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { LEAD, boardText, byName, finish, message, note, plan, report, review, revise } from './board.js'
 import { waitWithSignal } from './abort.js'
@@ -24,9 +25,11 @@ const dshRoute = { type: 'object',
   reasoningEffort: string('Optional effort supported by the selected model.'),
 } }
 const route = { type: 'object',
-  description: 'Optional route for this worker: either a DSH provider/model route (provider + model, optional reasoningEffort; must be one of the routes DSH authorizes for child agents), or a CLI executor route { "executor": "codex" | "agy" } (mock executor in this build). A CLI route cannot be combined with provider/model/reasoningEffort and does not support isolated worktrees. Omit to use the configured child default or inherit the coordinator.',
+  description: 'Optional route for this worker: either a DSH provider/model route (provider + model, optional reasoningEffort; must be one of the routes DSH authorizes for child agents), or a CLI executor route { "executor": "codex" | "agy" | "grok" }. codex and grok launch real local CLIs using local accounts. Omit cliModel and cliReasoningEffort to keep their local defaults. Only agy is simulated. If you assign a proposed CLI candidate by the same name and role, omit route to keep its settings. An explicit route replaces the full selection. A CLI route cannot be combined with provider/model/reasoningEffort and does not support isolated worktrees. Omit to use the configured child default or inherit the coordinator.',
   additionalProperties: false, properties: {
-  executor: { type: 'string', enum: ['dsh', 'codex', 'agy'], description: 'CLI executor for this member (mock mode in this build). "dsh" is accepted as the explicit legacy DSH marker and stripped. codex/agy must be used alone: do not pass provider/model/reasoningEffort with them.' },
+  executor: { type: 'string', enum: ['dsh', 'codex', 'agy', 'grok'], description: 'CLI executor for this member. "dsh" is accepted as the explicit legacy DSH marker and stripped. Do not pass provider/model/reasoningEffort with them. codex/grok run locally. Only agy is simulated.' },
+  cliModel: string('Optional local Codex or Grok CLI model id.'),
+  cliReasoningEffort: string('Optional CLI effort supported by this model. Grok: low, medium, high, xhigh. Codex: see the local model catalog.'),
   provider: string('DSH provider id (DSH routes only).'), model: string('Exact model id (DSH routes only).'),
   reasoningEffort: string('Optional effort supported by the selected model (DSH routes only).'),
 } }
@@ -66,7 +69,8 @@ export function registerSwarmTools(ctx, rt, { mode, auto } = {}) {
     if (!agent?.session || rt.closed || ctx.agents.get(agent.id) !== agent) return false
     const found = rt.locate(agent)
     if (found?.board.phase === 'active') return found.member.state !== 'killed' && roles.includes(found.member.role)
-    return firstStep.has(name) && agent.session.header.origin !== 'subagent' && mode?.enabled(agent.session) === true
+    return firstStep.has(name) && agent.session.header.origin !== 'subagent'
+      && (mode?.enabled(agent.session) === true || Boolean(auto?.headlessRequest))
   }
   function register(name, description, roles, parameters, execute) {
     const tool = defineTool({ name, description, parameters, output,
@@ -104,16 +108,20 @@ export function registerSwarmTools(ctx, rt, { mode, auto } = {}) {
         } }, description: 'Executable acceptance checks. The verifier runs exactly these and compares output instead of inventing its own checks. Name the repo path explicitly: a bare "git diff" fails when the session cwd is not a repository. Prefer one or two that prove the behaviour; do not restate version strings or hashes.' },
         route,
       } } },
-      verifier_route: { ...route, description: 'Optional DSH provider/model for the independent verifier. It must be one of the routes DSH authorizes for child agents (DSH Settings → 允许 Agent 为子智能体选择模型); call list_subagent_models to list them. Omit to use the configured child default or inherit the coordinator.' },
+      verifier_route: { ...route, description: 'Optional DSH or CLI route for the independent verifier. Omit to keep verifierRoute or the child default.' },
       verifier_display_name: string('Optional human label for the auto-assigned verifier, e.g. 体验验收. Defaults to "验收 · <first worker label>". Does not affect @mentions.'),
       verify: { type: 'string', enum: ['auto', 'self', 'separate'],
         description: 'Who verifies. auto (default) and separate assign one independent verifier per group of up to four workers; self lets the coordinator review reports directly without spawning a verifier.' },
       no_repo_reason: string('Required when the session working directory is not a git repository: why this round needs no version control. Recorded on the board as a system notice, and reused by swarm_finish when its no_repo_reason is omitted.'),
     }, async (args, { root, board }, signal) => {
-      // Normalize explicit routes first: CLI routes become exactly { executor } and an
+      // Normalize explicit routes first: CLI routes keep their executor and optional overrides and an
       // explicit-DSH marker is stripped before the batch is validated or planned.
-      const plannedWorkers = args.workers.map(worker => worker.route !== undefined
-        ? { ...worker, route: normalizeMemberRoute(worker.route) } : worker)
+      const candidates = board.posts.find(post => post.from === LEAD && post.cliCandidates)?.cliCandidates ?? []
+      const plannedWorkers = args.workers.map(worker => {
+        const candidate = candidates.find(item => item.name === worker.name && item.role === (worker.role ?? 'worker'))
+        const chosen = worker.route === undefined ? candidate?.route : worker.route
+        return chosen === undefined ? worker : { ...worker, route: normalizeMemberRoute(chosen) }
+      })
       const explicitVerifierRoute = args.verifier_route !== undefined ? normalizeMemberRoute(args.verifier_route) : undefined
       // CLI members and isolated worktrees are mutually exclusive; reject the whole batch
       // before the worktree-tool check or any board write / activation.
@@ -140,7 +148,10 @@ export function registerSwarmTools(ctx, rt, { mode, auto } = {}) {
       }
       // worker 的 cwd 可以指到协调者目录之外：那等于在没有版本控制的地方干活，
       // 而协调者那一侧的检查会显得一切正常。派活时就把它挡掉。
-      const strays = args.workers.filter(worker => worker.cwd && !repositoryOf(worker.cwd))
+      for (const worker of plannedWorkers) {
+        if (worker.cwd && isCliRoute(worker.route)) worker.cwd = resolve(workdir, worker.cwd)
+      }
+      const strays = plannedWorkers.filter(worker => worker.cwd && !repositoryOf(worker.cwd))
       if (strays.length) {
         throw new Error('These workers would work outside any git repository: '
           + strays.map(worker => worker.name + ' -> ' + worker.cwd).join(', ')
@@ -162,12 +173,14 @@ export function registerSwarmTools(ctx, rt, { mode, auto } = {}) {
         ...(configuredAuditorRoute && plannedWorkers.some(w => w.role === 'auditor' && !w.route) ? [configuredAuditorRoute] : []),
       ].filter(Boolean)
       const unique = new Map(routes.map(r => [isCliRoute(r)
-        ? JSON.stringify(['cli', r.executor])
+        ? JSON.stringify(['cli', r.executor, r.cliModel, r.cliReasoningEffort])
         : JSON.stringify([r.provider, r.model, r.reasoningEffort]), r]))
-      // CLI routes skip DSH validateRoute (allowedRoutes/call-config); the mock executor is
-      // always available, so only the known-executor availability check runs.
+      // Local executors bypass the DSH model catalog.
       await Promise.all([...unique.values()].map(r => isCliRoute(r)
-        ? Promise.resolve().then(() => { assertCliAvailable(r.executor) })
+        ? Promise.resolve().then(() => {
+          assertCliAvailable(r.executor)
+          rt.assertCliReady(r.executor)
+        })
         : rt.validateRoute(root, r, signal)))
       const needsDefault = (createsVerifier && !verifierRoute)
         || plannedWorkers.some(worker => !worker.route && !(worker.role === 'auditor' && configuredAuditorRoute))
@@ -177,7 +190,10 @@ export function registerSwarmTools(ctx, rt, { mode, auto } = {}) {
       if (!current) throw new Error('The Whale Pod changed while preparing the assignments.')
       // Default-route preflight is another await: close the explicit-route authorization window.
       for (const route of unique.values()) {
-        if (isCliRoute(route)) assertCliAvailable(route.executor)
+        if (isCliRoute(route)) {
+          assertCliAvailable(route.executor)
+          rt.assertCliReady(route.executor)
+        }
         else rt.assertRouteAuthorized(root, route)
       }
       const plannedArgs = { ...args, workers: plannedWorkers,

@@ -1,56 +1,21 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { resolve } from 'node:path'
 import { command } from '../index.js'
-import { EVENT, byName, finish, message, note, plan, projection as baseProjection, report, review } from '../src/board.js'
+import { byName, finish, message, note, plan, projection, report, retire, review } from '../src/board.js'
 import { createCliMock, mockReportFor } from '../src/cli-mock.js'
 import { pendingForMember, recoveryTicket } from '../src/delivery.js'
 import { SwarmRuntime } from '../src/runtime.js'
-import { switchModel } from '../src/tools.js'
+import { registerSwarmTools, switchModel } from '../src/tools.js'
 
-/**
- * Test-only projection shim: the baseline board.js in this branch predates the frozen
- * CLI route schema (the config/board worker adds it in a sibling branch). Present CLI
- * routes to the baseline schema as a placeholder DSH route and restore the canonical
- * { executor } route on the projected member, exactly as the merged board.js will.
- * Everything else goes through the real board.js projection unchanged.
- */
-function cliProjection() {
-  const executors = new Map()
-  const placeholder = { provider: 'cli-mock-placeholder', model: 'mock' }
-  const noteRoute = object => {
-    if (object?.route && (object.route.executor === 'codex' || object.route.executor === 'agy')) {
-      if (object.id) executors.set(object.id, object.route.executor)
-      object.route = { ...placeholder }
-    }
-  }
-  const restore = state => {
-    if (!state?.board || !state.board.members.some(member => executors.has(member.id))) return state
-    return { ...state, board: { ...state.board, members: state.board.members.map(member => {
-      const executor = executors.get(member.id)
-      return executor ? { ...member, route: { executor } } : member
-    }) } }
-  }
-  return {
-    apply(state, event) {
-      if (event?.type !== EVENT || !event.data) return restore(baseProjection.apply(state, event))
-      const data = structuredClone(event.data)
-      if (data.open) for (const member of data.open.members ?? []) noteRoute(member)
-      for (const member of data.add ?? []) noteRoute(member)
-      for (const member of data.update ?? []) if (member.route) noteRoute(member)
-      return restore(baseProjection.apply(state, { ...event, data }))
-    },
-  }
-}
-
-function fixture(t, { cliMock = createCliMock(), config = {} } = {}) {
+function fixture(t, { cliMock = createCliMock(), config = {}, headless = false } = {}) {
   const session = { header: { id: 'root' } }
   const coordinatorInbox = [], sent = [], starts = [], interrupts = [], prompts = [], resolvedRoutes = []
   const root = { id: 'root', session, status: 'idle', model: { current: () => ({ provider: 'test', model: 'base' }) },
     steer: message => coordinatorInbox.push(message), followup: message => coordinatorInbox.push(message) }
-  const armed = cliProjection()
   let seq = 0
-  let state = baseProjection.init(session.header, 0)
-  state = armed.apply(state, { seq: seq++, type: 'subagent/model-selection-policy', data: {
+  let state = projection.init(session.header, 0)
+  state = projection.apply(state, { seq: seq++, type: 'subagent/model-selection-policy', data: {
     allowedModels: [{ provider: 'test', model: 'base' }, { provider: 'test', model: 'fast' }],
   } })
   const ctx = {
@@ -69,10 +34,10 @@ function fixture(t, { cliMock = createCliMock(), config = {} } = {}) {
     },
   }
   const write = (_, type, data) => {
-    state = armed.apply(state, { seq: seq++, type, ignorable: true, data: structuredClone(data) })
+    state = projection.apply(state, { seq: seq++, type, ignorable: true, data: structuredClone(data) })
   }
   let currentConfig = { quietMs: 60_000, autoAssign: true, narrator: false, blockedModels: [], maxWorkersPerRound: 8, rules: [], ...config }
-  const rt = new SwarmRuntime(ctx, { stateOf: () => state }, 60_000, write, () => currentConfig, { cliMock })
+  const rt = new SwarmRuntime(ctx, { stateOf: () => state }, 60_000, write, () => currentConfig, { cliMock, headless })
   rt.start(root, 'Mock CLI integration round', [])
   t.after(() => rt.dispose())
   const read = () => rt.board(root)
@@ -101,6 +66,44 @@ async function waitFor(check, label = 'condition', timeoutMs = 3000) {
     await new Promise(resolve => setTimeout(resolve, 5))
   }
 }
+
+test('headless waits through a worker and the verifier it launches before the coordinator goes idle', async t => {
+  const worker = recordingMock(), verifier = recordingMock()
+  const f = fixture(t, { headless: true, cliMock: {
+    invoke: (request, signal) => (request.role === 'worker' ? worker : verifier).cliMock.invoke(request, signal),
+  } })
+  f.rt.agentStatus(f.root, 'running')
+  await f.publish(plan(f.read(), {
+    workers: [{ name: 'writer', brief: 'Read seed.txt.', route: { executor: 'codex' } }],
+    verifier_route: { executor: 'codex' },
+  }, defaultRoute))
+  let stopped = false
+  const join = f.rt.waitForCliRuns(f.root, new AbortController().signal).then(() => { stopped = true })
+  worker.gate.resolve()
+  await waitFor(() => verifier.requests.length === 1, 'CLI review')
+  assert.equal(stopped, false)
+  verifier.gate.resolve()
+  await join
+  assert.equal(f.rt.cliRuns.size, 0)
+  assert.equal(byName(f.read(), 'writer').verdict, 'pass')
+  assert.match(f.coordinatorInbox.at(-1).content.map(block => block.text).join('\n'), /\[pass\]/)
+})
+
+test('aborting a headless turn releases the wait without cancelling a shared run', async t => {
+  const { cliMock, gate } = recordingMock()
+  const f = fixture(t, { headless: true, cliMock })
+  await f.publish(plan(f.read(), { workers: [
+    { name: 'reader', brief: 'Read seed.txt.', route: { executor: 'codex' } },
+  ] }, defaultRoute))
+  const controller = new AbortController()
+  const join = f.rt.waitForCliRuns(f.root, controller.signal)
+  controller.abort()
+  await assert.rejects(join, { name: 'AbortError' })
+  assert.equal(f.rt.cliRuns.size, 1)
+  gate.resolve()
+  await f.rt.waitForCliRuns(f.root, new AbortController().signal)
+  assert.ok(byName(f.read(), 'reader').report > 0)
+})
 
 test('a CLI worker runs only the mock, writes a real report, returns to waiting and wakes its DSH verifier', { timeout: 10000 }, async t => {
   const { cliMock, gate, requests } = recordingMock()
@@ -471,4 +474,100 @@ test('members without an executor keep the DSH spawn path and never invoke the C
   assert.equal(requests.length, 0, 'the CLI mock is never invoked for DSH members')
   assert.equal(f.rt.cliRuns.size, 0)
   assert.equal(byName(f.read(), 'dsh-worker').state, 'waiting')
+})
+
+test('a one-shot verifier consumes simultaneous pending reports in order, using each worker directory', async t => {
+  const { cliMock, gate, requests } = recordingMock()
+  const f = fixture(t, { cliMock, config: { cliPermission: 'read-only', cliTimeoutMs: 4500 } })
+  f.ctx.get = key => key === 'workingDirectory' ? { get: () => process.cwd() } : undefined
+  await f.publish(plan(f.read(), {
+    workers: ['one', 'two'].map(name => ({ name, brief: 'Check ' + name, cwd: name })),
+    verifier_route: { executor: 'codex' },
+  }, defaultRoute))
+  for (const name of ['one', 'two']) {
+    const w = byName(f.read(), name)
+    f.rt.change(f.root, f.read().id, report(f.read(), w, 'Checked ' + name, w.briefNo))
+  }
+  await f.rt.deliver(f.root, f.read().id)
+  assert.equal(requests.length, 1)
+  assert.match(requests[0].prompt, /Review only worker "one"/)
+  assert.doesNotMatch(requests[0].prompt, /Checked two/)
+  assert.equal(requests[0].permission, 'read-only')
+  assert.equal(requests[0].timeoutMs, 4500)
+  gate.resolve()
+  await waitFor(() => f.read().posts.filter(post => post.kind === 'review').length === 2)
+  assert.equal(requests.length, 2)
+  assert.match(requests[1].prompt, /Review only worker "two"/)
+  assert.deepEqual(requests.map(r => r.cwd), [resolve('one'), resolve('two')])
+  assert.deepEqual(f.read().members.filter(m => m.role === 'worker').map(m => m.verdict), ['pass','pass'])
+})
+
+test('diagnostics redact tokens and do not publish raw CLI output', async t => {
+  const f = fixture(t, { cliMock: { async invoke() {
+    return { ok: false, exitCode: 3, stdout: 'sensitive prompt', stderr: 'Authorization: Bearer abcde OPENAI_API_KEY=secret42 sk-othersecret' }
+  } } })
+  await f.publish(plan(f.read(), { workers: [{ name: 'bad', brief: 'Fail', route: { executor: 'codex' } }] }, defaultRoute))
+  await waitFor(() => byName(f.read(), 'bad').state === 'paused')
+  assert.match(byName(f.read(), 'bad').fault, /redacted/)
+  assert.doesNotMatch(JSON.stringify(f.read()), /abcde|secret42|othersecret|sensitive prompt/)
+})
+
+test('CLI verifier retries and replacements receive the original pending evidence', async t => {
+  for (const action of ['retry', 'replace']) {
+    const requests = []
+    const mock = createCliMock()
+    const f = fixture(t, { cliMock: { async invoke(request, signal) {
+      requests.push(request)
+      if (requests.length === 1) return { ok: false, exitCode: 1, stderr: 'failed' }
+      return mock.invoke(request, signal)
+    } } })
+    await f.publish(plan(f.read(), {
+      workers: [{ name: 'author', brief: 'Do the work' }],
+      verifier_route: { executor: 'grok' },
+    }, defaultRoute))
+    const author = byName(f.read(), 'author')
+    await f.publish(report(f.read(), author, 'original evidence', author.briefNo))
+    await waitFor(() => byName(f.read(), 'verifier').state === 'paused')
+    const first = byName(f.read(), 'verifier')
+    await f.publish(action === 'retry'
+      ? { posts: [note('coordinator', [first.name], 'post', 'Retry please')] }
+      : retire(f.read(), first))
+    await waitFor(() => byName(f.read(), 'author').verdict === 'pass', action)
+    assert.equal(requests.length, 2)
+    assert.match(requests[1].prompt, /original evidence/)
+    assert.equal(requests[1].member.name, action === 'retry' ? 'verifier' : 'verifier-2')
+  }
+})
+
+test('configured proposals retain per-member CLI choices through real assignment and replay', async t => {
+  const { cliMock, gate, requests } = recordingMock()
+  const workers = [
+    { name: 'alpha', executor: 'codex', cliModel: 'sol', cliReasoningEffort: 'low' },
+    { name: 'beta', executor: 'codex', cliModel: 'luna', cliReasoningEffort: 'medium' },
+    { name: 'gamma', executor: 'codex' },
+  ]
+  const { rt, ctx, read, root, getConfig } = fixture(t, { cliMock, config: {
+    rules: [{ id: 'models', name: 'Models', keywords: ['models'], workers: workers.map(w => ({ ...w, brief: w.name })) }],
+  } })
+  rt.close(root, read(), { phase: 'stopped' })
+  const tools = new Map()
+  ctx.tools = { get() {}, register(tool) { tools.set(tool.name, tool) }, guard() {} }
+  ctx.systemPrompt = { section() {}, getSectionOrder() { return 10 } }
+  registerSwarmTools(ctx, rt)
+  await rt.startConfigured(root, 'Check models', [], getConfig())
+  const proposal = read().posts.find(post => post.cliCandidates)
+  assert.equal(proposal.cliCandidates.length, workers.length)
+  assert.match(proposal.text, /"cliModel":"sol"/)
+  assert.equal(requests.length, 0, 'a proposal alone never runs a CLI')
+  await tools.get('swarm_assign').execute({ verify: 'self', no_repo_reason: 'Only testing the mock runner.',
+    workers: workers.map(({ name }) => ({ name, brief: 'Check ' + name, owns: [name + '.txt'] })),
+  }, { agent: root, signal: new AbortController().signal })
+  await waitFor(() => requests.length === workers.length)
+  for (const { name, ...route } of workers) {
+    const request = requests.find(item => item.member.name === name)
+    assert.deepEqual(byName(read(), name).route, route)
+    for (const key of ['executor', 'cliModel', 'cliReasoningEffort']) assert.equal(request[key], route[key])
+  }
+  gate.resolve()
+  await waitFor(() => workers.every(w => byName(read(), w.name).report))
 })

@@ -60,6 +60,7 @@ test('the plugin entry registers both projections, the command, the tools and th
   assert.deepEqual(f.registrations, ['agySwarm', MODE_KEY])
   assert.deepEqual(f.commands.map(command => command.name), ['swarm'])
   assert.equal(f.tools.length, 7)
+  assert.equal(f.listeners['agent/turn-stopping'], undefined, 'interactive turns never wait on CLI jobs')
   assert.equal(typeof f.ctx.service, 'function', 'the Remote service class is handed to Cordis')
   for (const name of ['subagent/start', 'subagent/end', 'agent/created', 'agent/disposed', 'agent/status', 'session/event']) {
     assert.equal((f.listeners[name] ?? []).length, 1, `${name} has one observer`)
@@ -85,10 +86,7 @@ test('a committed user message only reaches the automatic start when the Session
 
 const flush = async () => { for (let tick = 0; tick < 3; tick++) await new Promise(resolve => setImmediate(resolve)) }
 
-/** The plugin wired to a host-shaped harness with one active board and a started worker. */
-async function activeBoard(t) {
-  const f = harness(t)
-  await apply(f.ctx, {})
+function useBoardStore(f) {
   const runtime = f.ctx.__agySwarmRuntime
   // The harness writes no plugin records, so stand in for the Host store and let a real board exist.
   let seq = 1000
@@ -96,6 +94,37 @@ async function activeBoard(t) {
     f.states.set('agySwarm', projection.apply(f.states.get('agySwarm'),
       { seq: seq++, type, ignorable: true, data: structuredClone(data) }))
   }
+  return runtime
+}
+
+test('only a matching one-shot /swarm task starts headless collaboration without changing session mode', async t => {
+  for (const [task, objective] of [
+    ['/swarm start Read seed.txt', 'Read seed.txt'], ['/swarm Read seed.txt', 'Read seed.txt'],
+    ['/swarm status'], ['/swarm start'], ['Read seed.txt'],
+  ]) {
+    const f = harness(t)
+    f.ctx.get = key => key === 'headlessStartup' ? { task } : undefined
+    await apply(f.ctx, { narrator: false })
+    const runtime = useBoardStore(f)
+    t.after(() => runtime.dispose())
+    assert.equal(f.listeners['agent/turn-stopping'].length, 1)
+    const send = text => f.emit(f.root.session, { type: 'user/message',
+      data: { source: { kind: 'user' }, content: [{ type: 'text', text }] } })
+    send('/swarm start unrelated message')
+    await flush()
+    assert.equal(runtime.board(f.root)?.objective, undefined)
+    send(task)
+    await flush()
+    assert.equal(runtime.board(f.root)?.objective, objective, task)
+    assert.equal(f.states.get(MODE_KEY).enabled, false)
+  }
+})
+
+/** The plugin wired to a host-shaped harness with one active board and a started worker. */
+async function activeBoard(t) {
+  const f = harness(t)
+  await apply(f.ctx, {})
+  const runtime = useBoardStore(f)
   runtime.start(f.root, 'Verify the parser', [])
   const boardId = runtime.board(f.root).id
   await runtime.publish(f.root, boardId,

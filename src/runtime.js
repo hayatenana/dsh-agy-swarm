@@ -1,3 +1,7 @@
+import { resolve } from 'node:path'
+import { listCliModels, assertCatalogSelection } from './cli-catalog.js'
+import { cliRouteLabel, cliSelection } from './cli-models.js'
+import { createCodexExecutor, probeCodex } from './cli-codex.js'
 import { randomUUID } from 'node:crypto'
 import { isDeepStrictEqual } from 'node:util'
 import { createUserMessage } from '@deepseek-ai/dsh-llm'
@@ -10,8 +14,9 @@ import { repositoryOf } from './seam.js'
 import { canResume, narratorTrigger, pendingForMember, recoveryTicket } from './delivery.js'
 import { DEFAULT_MAX_WORKERS_PER_ROUND, assertRouteAllowed, resolveAutoAssignment } from './config.js'
 import {
-  DEFAULT_CLI_PERMISSION, assertCliAvailable, assertCliRouteShape, createCliMock, isCliRoute, normalizeMemberRoute, parseCliResult,
+  DEFAULT_CLI_PERMISSION, assertCliAvailable, assertCliRouteShape, createCliMock, isCliRoute, normalizeMemberRoute, parseCliResult, pendingVerificationTarget,
 } from './cli-mock.js'
+import { createGrokExecutor, probeGrok } from './cli-grok.js'
 
 // DSH parses user messages for slash commands. Tag injected guidance as a
 // plugin notice and strip the command so it cannot re-enter this plugin.
@@ -58,10 +63,11 @@ export function proposalText(assignment, defaultRoute) {
     : 'the coordinator model'
   const roster = assignment.workers.map((worker, index) => {
     const route = isCliRoute(worker.route)
-      ? `CLI: ${worker.route.executor} (mock)`
+      ? `${cliRouteLabel(worker.route)}${worker.route.executor === 'agy' ? ' (mock)' : ''}`
       : worker.route ? `${worker.route.provider}/${worker.route.model}` : `${inherited} (inherited)`
     const label = worker.displayName ? ` (${worker.displayName})` : ''
-    return `${index + 1}. @${worker.name}${label} · ${route}\n   ${worker.brief}`
+    const selection = isCliRoute(worker.route) ? ' · route ' + JSON.stringify(worker.route) : ''
+    return `${index + 1}. @${worker.name}${label} · ${route}${selection}\n   ${worker.brief}`
   })
   return `Staffing rule "${rules}" matched. This round was NOT staffed automatically — decide in this turn.\n`
     + `Candidate roster (${assignment.workers.length}); briefs come from role templates and carry no owns/acceptance:\n`
@@ -102,11 +108,16 @@ const hasChildSession = member => isChild(member) || member.role === 'narrator'
 const declaresCliExecutor = route => route !== null && typeof route === 'object'
   && route.executor !== undefined && route.executor !== null && route.executor !== '' && route.executor !== 'dsh'
 
+function cliDiagnostic(value) {
+  return String(value ?? '').replace(/(bearer|(?:api[-_]?key|token|password|secret)["']?[:= ]+)\s*["']?[^\s"',]+/gi, '$1 [redacted]')
+    .replace(/\b(?:sk|xai)-[\w-]+/gi, '[redacted]').replace(/\s+/g, ' ').trim().slice(0, 380)
+}
+
 /** A CLI run lives only in this process; a Host restart cannot resume it. */
 const CLI_RESTART_FAULT = 'This CLI run was lost when Whale Pod restarted and cannot be resumed. Reassign the work or use the dsh executor.'
 
 const routeKey = route => JSON.stringify(isCliRoute(route)
-  ? ['cli', route.executor]
+  ? ['cli', route.executor, route.cliModel, route.cliReasoningEffort]
   : [route.provider, route.model, route.reasoningEffort])
 // 显式路由准入也覆盖 narrator：它有真实子会话，配置的 narratorRoute 必须过宿主允许列表，
 // 不能因为 isChild 不含它而冒充继承绕过校验。它仍不计入交付人数/进度/收队门禁。
@@ -186,11 +197,17 @@ export class SwarmRuntime {
     this.quietMs = quietMs
     this.appendRecord = appendRecord
     this.getConfig = getConfig
-    // CLI executor seam: the default is the deterministic in-process mock. A future real
-    // codex/agy executor can be injected here with the same invoke(request, signal) contract.
-    this.cliMock = options.cliMock ?? createCliMock()
-    // In-flight CLI (mock) runs by member id. These are not DSH child sessions.
+    this.headless = options.headless === true
+    // Only tests inject a mock for every executor.
+    this.cliMockInjected = options.cliMock !== undefined
+    this.cliExecutors = {
+      codex: options.cliMock ?? createCodexExecutor(),
+      grok: options.cliMock ?? createGrokExecutor(),
+      agy: options.cliMock ?? createCliMock(),
+    }
+    // In-flight one-shot runs have no DSH child session.
     this.cliRuns = new Map()
+    this.cliCatalogs = new Map()
     this.scheduler = new MemberScheduler(job => this.drain(job))
     this.timers = new Map()
     // 合并汇报的保底冲刷定时器（按 boardId）。见 deliver / deferCoordinatorDelivery。
@@ -261,6 +278,7 @@ export class SwarmRuntime {
       if (declaresCliExecutor(member.route)) {
         const executor = assertCliRouteShape(member.route)
         assertCliAvailable(executor)
+        this.assertCliReady(executor)
         if (!['worker', 'verifier', 'auditor'].includes(member.role)) {
           throw new Error('Only worker, verifier and auditor can use a CLI executor.')
         }
@@ -447,6 +465,7 @@ export class SwarmRuntime {
       if (declaresCliExecutor(route)) {
         assertCliRouteShape(route)
         assertCliAvailable(route.executor)
+        this.assertCliReady(route.executor)
       } else this.assertRouteAuthorized(root, route)
     }
     // open checks round ownership once and invokes prepare synchronously before its first append.
@@ -457,7 +476,12 @@ export class SwarmRuntime {
     // 注入合成 user 消息），followup 走插件 notice（命令文本本身不进入模型上下文）。
     let delta
     const board = this.open(root, objective, () => {
-      delta = { posts: [note(LEAD, [], 'post', proposalText(assignment, defaultSelection.route))] }
+      const proposal = note(LEAD, [], 'post', proposalText(assignment, defaultSelection.route))
+      const candidates = assignment.workers.filter(worker => isCliRoute(worker.route))
+      if (candidates.length) proposal.cliCandidates = candidates.map(({ name, role, route }) => ({
+        name, role: role ?? 'worker', route,
+      }))
+      delta = { posts: [proposal] }
     })
     try {
       // The explicit followup below is the coordinator's copy of the goal (and attachments).
@@ -546,7 +570,7 @@ export class SwarmRuntime {
     if (!route) return
     if (isCliRoute(route)) throw new Error('Only worker, verifier and auditor can use a CLI executor.')
     if (declaresCliExecutor(route)) {
-      throw new Error(`Unknown CLI executor "${String(route.executor)}". Supported executors: codex, agy.`)
+      throw new Error(`Unknown CLI executor "${String(route.executor)}". Supported executors: codex, agy, grok.`)
     }
     const target = route.executor === 'dsh' ? normalizeMemberRoute(route) : route
     this.assertRouteAuthorized(root, target)
@@ -560,11 +584,37 @@ export class SwarmRuntime {
    * executor is known and available (the mock is always available); DSH routes keep the
    * existing authorization + call-config preflight unchanged.
    */
+  assertCliReady(executor) {
+    if (this.cliMockInjected || executor === 'agy') return
+    const probe = executor === 'codex' ? probeCodex() : probeGrok()
+    if (!probe.available) throw new Error(probe.reason)
+    if (executor === 'grok' && process.platform === 'win32') {
+      const { cliPermission = DEFAULT_CLI_PERMISSION, allowUnsandboxedGrok } = this.policy()
+      if (cliPermission === 'read-only') throw new Error('Windows Grok CLI cannot enforce read-only access.')
+      if (cliPermission === 'workspace-write' && !allowUnsandboxedGrok) {
+        throw new Error('Grok may write outside the workspace on Windows. Confirm this risk in Whale Pod settings before use (allowUnsandboxedGrok).')
+      }
+    }
+  }
+
+  // Concurrent members share one read per executor. A failed probe is retryable.
+  cliCatalog(executor) {
+    const cached = this.cliCatalogs.get(executor)
+    if (cached && cached.until > Date.now()) return cached.promise
+    const promise = listCliModels(executor, this.lifetime.signal).catch(error => {
+      if (this.cliCatalogs.get(executor)?.promise === promise) this.cliCatalogs.delete(executor)
+      throw error
+    })
+    this.cliCatalogs.set(executor, { until: Date.now() + 60000, promise })
+    return promise
+  }
+
   async validateMemberRoute(root, route, signal) {
     if (!route) return
     if (declaresCliExecutor(route)) {
       const executor = assertCliRouteShape(route)
       assertCliAvailable(executor)
+      this.assertCliReady(executor)
       signal?.throwIfAborted?.()
       return
     }
@@ -577,6 +627,7 @@ export class SwarmRuntime {
     if (isCliRoute(member.route)) {
       assertCliRouteShape(member.route)
       assertCliAvailable(member.route.executor)
+      this.assertCliReady(member.route.executor)
       return
     }
     if (declaresCliExecutor(member.route)) {
@@ -618,7 +669,22 @@ export class SwarmRuntime {
   }
 
   pending(board, member) {
-    return member?.state === 'paused' ? [] : pendingForMember(board, member)
+    if (member?.state === 'paused') return []
+    const pending = pendingForMember(board, member)
+    if (member?.role !== 'verifier' || !isCliRoute(member.route)) return pending
+    // One CLI answer reviews one report. Leave later reports queued and ignore
+    // stand-alone mentions until there is a current report to review.
+    if (!pending.length) return []
+    const target = pendingVerificationTarget(board, member.name)
+    if (!target) return []
+    const end = pending.findIndex(post => post.no === target.report)
+    if (end >= 0) return pending.slice(0, end + 1)
+    // A replacement gets a handoff post, and a retry gets a new mention. Replay
+    // the original evidence without consuming a later worker's report.
+    const original = board.posts.find(post => post.no === target.report && post.kind === 'report')
+    if (!original) return []
+    const trigger = pending.findIndex(post => post.kind !== 'brief')
+    return [original, ...pending.slice(0, trigger < 0 || pending[trigger].kind === 'report' ? 0 : trigger + 1)]
   }
 
   async publish(root, id, delta) {
@@ -750,7 +816,10 @@ export class SwarmRuntime {
         const current = board?.members.find(item => item.id === m.id)
         // A running turn owns its current model and outbox. Do not interrupt it or advance its cursor;
         // onEnd will make it waiting and schedule the next delivery through the policy gate below.
-        if (signal.aborted || !current || ['killed', 'paused', 'working'].includes(current.state)) return
+        if (signal.aborted || !current || ['killed', 'paused'].includes(current.state)) return
+        // In headless mode a steer queued before turn-stopping returns keeps
+        // the coordinator alive. An idle notification would arrive too late.
+        if (current.state === 'working' && !(this.headless && current.role === 'coordinator')) return
         // Use one post-flush snapshot for pending work, branching, policy checks and activation options.
         // If another path already consumed the outbox, refreshing pending prevents a duplicate delivery.
         m = current
@@ -766,17 +835,18 @@ export class SwarmRuntime {
           // Native selection and the board projection can be briefly out of sync; either one may block.
           this.assertMemberRouteAllowed(root, m)
           if (isCliRoute(m.route)) {
-            // CLI members have no DSH child session: run the (mock) external executor instead of the
+            // CLI members have no DSH child session: run the external executor instead of the
             // spawn provider. The run is one-shot, starts in the background and settles through the board.
             const executor = m.route.executor
-            const prompt = this.cliPrompt(board, m, text, executor)
+            const target = m.role === 'verifier' ? pendingVerificationTarget(board, m.name) : null
+            const prompt = this.cliPrompt(board, m, text, executor, target)
             this.change(root, boardId, { update: [{ id: m.id, state: 'working', fault: '',
-              started: true, cursor: pending.at(-1).no, deliveryHold: null }] })
+              started: true, cursor: Math.max(m.cursor, pending.at(-1).no), deliveryHold: null }] })
             if (signal.aborted || !this.current(root, boardId)) return
             const snapshot = this.current(root, boardId)
             const live = snapshot.members.find(item => item.id === m.id)
             if (!live || live.state === 'killed') return
-            this.launchCliRun(root, boardId, live, snapshot, executor, prompt, signal)
+            this.launchCliRun(root, boardId, live, snapshot, executor, prompt, signal, target)
             return
           }
           if (m.role === 'narrator' && m.route) {
@@ -856,54 +926,98 @@ export class SwarmRuntime {
     return member.name.slice(0, 23) + '-' + member.id.slice(0, 8)
   }
 
+  // DSH waits for native children but cannot see our one-shot processes.
+  // A native worker can start a CLI verifier after the coordinator went idle,
+  // so join from either turn. A report can itself launch another CLI run.
+  async waitForCliRuns(agent, signal) {
+    if (!this.headless || !this.cliRuns.size) return
+    const owner = this.locate(agent)
+    if (!owner || owner.board.phase !== 'active') return
+    const { root, board: { id } } = owner
+    const pending = () => [...this.cliRuns.values()].filter(run => run.root === root && run.boardId === id)
+    let runs = pending()
+    if (!runs.length) return
+    const stop = AbortSignal.any([signal, this.lifetime.signal])
+    while (runs.length && this.current(root, id)) {
+      await waitWithSignal(stop, () => Promise.all(runs.map(run => run.promise)))
+      runs = pending()
+    }
+    // A pause notice or a batched review can still be in the public outbox.
+    const board = this.current(root, id)
+    if (board && this.pending(board, byName(board, LEAD)).length) {
+      await waitWithSignal(stop, () => this.scheduler.deliver(root, id, root.id))
+    }
+  }
+
   /** Prompt handed to a CLI executor: identity, brief, board context and the output contract. */
-  cliPrompt(board, member, text, executor) {
+  cliPrompt(board, member, text, executor, target) {
     const contract = member.role === 'verifier'
       ? 'A verifier returns {"type":"review","worker":"<worker>","report":<pending report post number>,'
         + '"verdict":"pass|changes","evidence":"...","verification":[{"claim":"...","method":"rerun|inspect",'
         + '"observed":"...","outcome":"confirmed|refuted|unverified"}],"residualRisk":"..."} against the current '
-        + 'pending report; a pass needs at least one confirmed verification entry and a non-empty residualRisk.'
+        + 'pending report. For rerun include command. A pass needs at least one confirmed verification entry. '
+        + 'Use at least 8 characters for residualRisk. Never edit files as verifier.'
       : `A ${member.role} returns {"type":"report","brief":${member.briefNo ?? '<current brief post number>'},`
         + '"evidence":"...","changes":"...","checks":[{"command":"...","result":"pass|fail|not_run",'
         + '"output":"...","evidenceRef":"..."}],"notRun":"..."}. Never report a check you did not run as pass '
-        + 'and never fabricate evidence.'
+        + 'and never fabricate evidence. Omit unused optional fields such as output, evidenceRef or notRun. Never use empty strings.'
     return [
       `Swarm objective:\n${board.objective}`,
-      `You are @${member.name} (${member.role}) for this Whale Pod round. A CLI executor "${executor}" (mock mode in this build) `
-        + 'runs this one-shot delivery. The board is written only from your final JSON result by the runtime; you cannot call swarm_* tools.',
+      `You are @${member.name} (${member.role}) for this Whale Pod round. A CLI executor "${executor}"`
+        + (executor !== 'agy' && !this.cliMockInjected ? '' : ' (mock mode in this build)')
+        + ' runs this one-shot delivery. The board is written only from your final JSON result by the runtime; you cannot call swarm_* tools.',
       `Your public brief:\n${member.brief}`,
       member.briefNo ? `briefNo: ${member.briefNo}` : '',
+      member.owns?.length ? 'Owned paths: ' + JSON.stringify(member.owns) : '',
+      member.acceptance?.length ? 'Acceptance checks: ' + JSON.stringify(member.acceptance) : '',
       `Shared board:\n${text}`,
-      'Output contract: the final answer must contain exactly one JSON object inside a ```json fence (or a single balanced JSON object). ' + contract,
+      target ? `Review only worker "${target.name}" (no @), report ${target.report}. Worker brief:\n${target.brief}` : '',
+      'Output contract: the final answer must contain exactly one JSON object inside a ```json fence (or a single balanced JSON object). '
+        + 'This schema takes precedence over any output format in the brief or board. Put the requested result in evidence. '
+        + 'Do not add top-level fields. ' + contract,
     ].filter(Boolean).join('\n\n')
   }
 
   /**
-   * Start one CLI (mock) run for a member that is already marked working. The run is
+   * Start one CLI run for a member that is already marked working. The run is
    * asynchronous: drain() returns immediately so the assignment publishes do not wait
    * for the executor. Settling writes the board through report()/review() and wakes
    * the next actors through the existing deliver() path.
    */
-  launchCliRun(root, boardId, member, board, executor, prompt, jobSignal) {
+  launchCliRun(root, boardId, member, board, executor, prompt, jobSignal, target) {
     const controller = new AbortController()
     const signal = AbortSignal.any([jobSignal, this.lifetime.signal, controller.signal])
     const run = { controller, root, boardId, memberId: member.id, executor, promise: null }
-    this.cliRuns.set(member.id, run)
+    const policy = this.policy()
+    const sessionDir = this.ctx.get?.('workingDirectory')?.get(root.session) || process.cwd()
     const request = {
-      executor, role: member.role, permission: this.policy().cliPermission ?? DEFAULT_CLI_PERMISSION,
-      cwd: member.cwd ?? null, prompt, member, board,
+      executor, ...cliSelection(executor, member.route), role: member.role, permission: policy.cliPermission ?? DEFAULT_CLI_PERMISSION,
+      timeoutMs: policy.cliTimeoutMs, cwd: resolve(sessionDir, member.cwd || target?.cwd || '.'), prompt, member, board,
     }
+    this.cliRuns.set(member.id, run)
     const settle = async result => {
       if (signal.aborted || this.closed || !this.current(root, boardId)) return
       try {
-        await this.finishCliRun(root, boardId, member, executor, result)
+        await this.finishCliRun(root, boardId, member, executor, result, target?.report)
       } catch (error) {
         // A board race or a closed round after the write attempt is not a CLI result failure.
         if (!signal.aborted && !this.closed) this.ctx.logger.warn('Swarm CLI settlement: ' + faultText(error))
       }
     }
+    const runner = this.cliExecutors[executor]
     run.promise = Promise.resolve()
-      .then(() => this.cliMock.invoke(request, signal))
+      .then(async () => {
+        if (!this.cliMockInjected && (request.cliModel || request.cliReasoningEffort)) {
+          const catalog = await waitWithSignal(signal, () => this.cliCatalog(executor))
+          assertCatalogSelection(request, catalog)
+          signal.throwIfAborted()
+          this.assertCliReady(executor)
+          if ((this.policy().cliPermission ?? DEFAULT_CLI_PERMISSION) !== request.permission) {
+            throw new Error('CLI permissions changed during model discovery. Retry with the current settings.')
+          }
+        }
+        return runner.invoke(request, signal)
+      })
       .then(result => settle(result), error => {
         if (signal.aborted || this.closed || !this.current(root, boardId)) return
         this.failCliRun(root, boardId, member, executor, error, 'run')
@@ -914,7 +1028,7 @@ export class SwarmRuntime {
       .finally(() => { if (this.cliRuns.get(member.id) === run) this.cliRuns.delete(member.id) })
   }
 
-  async finishCliRun(root, boardId, member, executor, result) {
+  async finishCliRun(root, boardId, member, executor, result, expectedReport) {
     const board = this.current(root, boardId)
     if (!board) return
     const live = board.members.find(item => item.id === member.id)
@@ -927,6 +1041,9 @@ export class SwarmRuntime {
     let delta
     try {
       const contract = parseCliResult(text, { role: live.role, board, member: live })
+      if (contract.type === 'review' && contract.report !== expectedReport) {
+        throw new Error('CLI review does not match the delivered report.')
+      }
       if (contract.type === 'report') {
         delta = report(board, live, contract.evidence, contract.brief, {
           ...(contract.changes !== undefined && { changes: contract.changes }),
@@ -953,7 +1070,7 @@ export class SwarmRuntime {
     const board = this.current(root, boardId)
     const live = board?.members.find(item => item.id === member.id)
     if (!live || live.state === 'killed' || live.state === 'paused') return
-    const label = `CLI ${executor} (mock)`
+    const label = executor !== 'agy' && !this.cliMockInjected ? `CLI ${executor}` : `CLI ${executor} (mock)`
     let detail
     if (phase === 'result') {
       detail = `produced no valid result JSON (${faultText(error)}). The member is paused; no report or review was created.`
@@ -961,12 +1078,12 @@ export class SwarmRuntime {
       const parts = []
       if (error.timedOut) parts.push('timed out')
       if (error.exitCode !== undefined && error.exitCode !== null) parts.push('exit code ' + error.exitCode)
-      const stderr = String(error.stderr ?? '').trim().replace(/\s+/g, ' ')
+      const stderr = cliDiagnostic(error.stderr)
       detail = `failed${parts.length ? ' (' + parts.join(', ') + ')' : ''}${stderr ? ': ' + stderr : ''}. The member is paused; no report or review was created.`
     } else {
       detail = `failed: ${faultText(error)}. The member is paused; no report or review was created.`
     }
-    this.pause(root, boardId, live, `${label} ${detail}`.slice(0, 400))
+    this.pause(root, boardId, live, `${label} ${cliDiagnostic(detail)}`.slice(0, 400))
   }
 
   pause(root, id, member, reason) {
@@ -1312,7 +1429,7 @@ export class SwarmRuntime {
     this.interrupts.delete(member.id)
     this.settledRuns.delete(member.id)
     this.userCancels.delete(member.id)
-    // A CLI run is an in-process (mock) handle, not a DSH child session: abort it here
+    // A CLI run has an in-process handle, not a DSH child session: abort it here
     // and never send a native interrupt for a CLI member.
     const cliRun = this.cliRuns.get(member.id)
     if (cliRun) {
@@ -1335,7 +1452,7 @@ export class SwarmRuntime {
       if (declaresCliExecutor(route)) {
         // A retiring CLI verifier hands its {executor} route to the replacement: CLI routes
         // are not DSH-authorized selections, so preflight them as CLI executors instead.
-        try { assertCliRouteShape(route); assertCliAvailable(route.executor) }
+        try { assertCliRouteShape(route); assertCliAvailable(route.executor); this.assertCliReady(route.executor) }
         catch (cause) {
           throw new Error(`Refusing to retire @${m.name}: the replacement verifier would inherit an unusable CLI route (${faultText(cause)}).`, { cause })
         }

@@ -69,10 +69,11 @@ export function objectiveOf(data) {
  * second message never opens a duplicate.
  */
 export class SwarmAutoStart {
-  constructor({ rt, mode, config }) {
+  constructor({ rt, mode, config, headlessRequest }) {
     this.rt = rt
     this.mode = mode
     this.config = config
+    this.headlessRequest = headlessRequest
     this.starts = new Map()
     this.failed = new WeakMap()
   }
@@ -87,10 +88,12 @@ export class SwarmAutoStart {
     if (!agent || this.rt.closed) return
     if (this.rt.ctx.agents.get(agent.id) !== agent) return
     if (agent.session?.header?.origin === 'subagent') return
-    const objective = objectiveOf(data)
-    if (!objective) return
+    const text = objectiveOf(data)
+    if (!text) return
     this.failed.delete(agent)
-    if (!this.mode.enabled(agent.session) || objective.startsWith(MANUAL_PREFIX)) return
+    const manual = text === this.headlessRequest?.text
+    if (!manual && (!this.mode.enabled(agent.session) || text.startsWith(MANUAL_PREFIX))) return
+    const objective = manual ? this.headlessRequest.objective : text
     // 停摆的上一轮不再拦截：否则模式开着也永远不会建队。
     if (boardIsLive(this.rt.board(agent), Date.now(), this.rt.quietMs, this.rt.busy(agent))) return
     if (objective.length > LIMITS.objective) {
@@ -109,7 +112,8 @@ export class SwarmAutoStart {
     // Register before returning from session/event. Writes must wait until the append is over.
     const promise = Promise.resolve().then(() => {
       controller.signal.throwIfAborted()
-      return this.rt.startConfigured(agent, objective, [], this.config(), controller.signal, 'prompt', () => this.mode.enabled(agent.session))
+      return this.rt.startConfigured(agent, objective, [], this.config(), controller.signal, 'prompt',
+        () => manual || this.mode.enabled(agent.session))
     })
     const observed = promise.catch(error => {
       if (!controller.signal.aborted && !this.rt.closed) {

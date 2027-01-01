@@ -19,6 +19,8 @@ const workerConfig = z.object({
   brief: z.string().max(LIMITS.brief),
   // CLI executor for a rule worker (flat, matching provider/model); absent/'dsh' is the DSH path.
   executor: z.string().max(16),
+  cliModel: z.string().max(LIMITS.model),
+  cliReasoningEffort: z.string().max(LIMITS.reasoningEffort),
   provider: z.string().max(LIMITS.provider).default(''),
   model: z.string().max(LIMITS.model).default(''),
   role: z.string().max(LIMITS.role),
@@ -40,6 +42,8 @@ const ruleConfig = z.object({
 const roleRouteConfig = z.union([
   z.object({
     executor: z.string().max(16),
+    cliModel: z.string().max(LIMITS.model),
+    cliReasoningEffort: z.string().max(LIMITS.reasoningEffort),
     provider: z.string().max(LIMITS.provider).default(''),
     model: z.string().max(LIMITS.model).default(''),
     reasoningEffort: z.string().max(LIMITS.reasoningEffort),
@@ -47,6 +51,9 @@ const roleRouteConfig = z.union([
   z.const(''),
 ])
 export const Config = z.transform(z.object({
+  cliPermission: z.union(['read-only', 'workspace-write', 'danger-full-access'].map(value => z.const(value))),
+  cliTimeoutMs: z.natural().min(1).max(86400000),
+  allowUnsandboxedGrok: z.boolean(),
   quietMs: z.natural().max(LIMITS.quietMs).default(DEFAULT_QUIET_MS),
   autoAssign: z.boolean().default(true),
   // 一等只读「解读助理」角色：默认开启。normalizeConfig 对缺省保持关闭（保护直接构造
@@ -77,6 +84,16 @@ const help = [
 ].join('\n')
 const success = text => ({ kind: 'success', text })
 const controls = new Set(['board', 'status', 'post', 'tell', 'revise', 'model', 'remove', 'stop', 'help'])
+
+// The one-shot driver submits its argument as ordinary user text, bypassing
+// the command dispatcher. Only an explicit task opts this invocation in.
+function headlessRequest(task) {
+  const text = task?.trim()
+  const match = /^\/swarm\s+(\S+)(?:\s+([\s\S]*))?$/.exec(text ?? '')
+  if (!match || controls.has(match[1])) return
+  const objective = match[1] === 'start' ? match[2] : text.slice('/swarm'.length).trim()
+  if (objective) return { text, objective }
+}
 
 function selectPage(board, tail) {
   const match = /^(?:(\d+)\s*)?(?:@([a-z][a-z0-9-]*))?$/.exec(tail)
@@ -161,9 +178,12 @@ export async function apply(ctx, config) {
     ? sessionApi : await import('@deepseek-ai/dsh-session-store')
   const handle = await ctx.sessionProjections.register(projection)
   const modeHandle = await ctx.sessionProjections.register(modeProjection)
-  const rt = new SwarmRuntime(ctx, handle, currentConfig.quietMs, records.appendPluginRecord, () => currentConfig)
+  const headless = ctx.get?.('headlessStartup')
+  const rt = new SwarmRuntime(ctx, handle, currentConfig.quietMs, records.appendPluginRecord, () => currentConfig,
+    { headless: Boolean(headless) })
   const mode = new SwarmMode(modeHandle, records.appendPluginRecord)
-  const auto = new SwarmAutoStart({ rt, mode, config: () => currentConfig })
+  const auto = new SwarmAutoStart({ rt, mode, config: () => currentConfig,
+    headlessRequest: headlessRequest(headless?.task) })
   const remote = new SwarmRemote(ctx, rt, () => currentConfig, next => {
     currentConfig = normalizeConfig(next)
     rt.quietMs = currentConfig.quietMs
@@ -177,6 +197,9 @@ export async function apply(ctx, config) {
     handler: invocation => command(rt, () => currentConfig, invocation),
   })
   const global = { global: true }
+  if (headless) ctx.on('agent/turn-stopping', async ({ agent, signal }) => {
+    await rt.waitForCliRuns(agent, signal)
+  }, global)
   ctx.on('subagent/start', info => rt.later(() => rt.onStart(info)), global)
   ctx.on('subagent/end', info => rt.later(() => rt.onEnd(info)), global)
   ctx.on('agent/created', async ({ agent }) => { await Promise.resolve(); rt.restore(agent) }, global)

@@ -1,14 +1,37 @@
 # 鲸群 CLI 模式测试方案（Test Plan）
 
-> **状态：Mock 垂直切片已实现并有自动化覆盖（v1.1.0，合并线 `af69b7e`）；真实 CLI E2E 全部 blocked**
->
-> 日期：2026-12-31
->
-> 适用版本：`@tigaly/dsh-whale-pod` **1.1.0**（Mock 预览；规划基线 `4a45c68`）
->
-> 对应方案：[CLI 模式接入方案（RFC）](./CLI-MODE-PLAN.zh.md) · [架构设计](./ARCHITECTURE.zh.md) · [异机验收](../TESTING.md)
+> **工作区开发版 · 2027-01-01**。以下真机记录优先于 1.1.0 Mock 时代的测试基线、计划和阻塞清单。未发布。对应[接入方案](./CLI-MODE-PLAN.zh.md)与[回归命令](../TESTING.md)。
 
-> **当前状态（先看）**：v1.1.0 已合并 CLI **Mock** 垂直切片：设置页可选 `Codex CLI（Mock）` / `agy CLI（Mock）`，runtime 通过进程内确定性 Mock 生成带 `[mock-cli]` 标识的 report / review 并经真实 `board.report()` / `review()` 门写板；**不启动真实 `codex` / `agy`、不联网、不登录、不读取或修改工作区**。自动化已有 5 个新测试文件（T-CFG / T-CLI-RUN(Mock) / T-OUT / T-RT / T-UI·OPT 的 Mock 覆盖，详见 §1.1），但**真实 CLI 端到端（T-E2E-01…12）全部 blocked / 未执行**：真实 CLI 适配器尚未实现，本机 `codex-cli 0.180.0` 仅只读查看过 `--version` / `exec --help`、登录态未验证，`agy` 仍不在 PATH。不得用 Mock 或 fake 结果替代真实 E2E，也不得伪造登录。
+## 按成员选择模型的验收
+
+在同一台 Windows 机器的 `D:\git_proj\TE` 下使用真实 CLI。模型选择这组测试由 Node 测试宿主驱动 Whale Pod 的运行时、投影和外部进程，独立于下节的 DSH Web 会话。仅测试进程为 Windows Grok 显式接受缺少隔离的风险。保存配置的测试使用临时存储，未改全局 CLI 配置。
+
+| 检查 | 结果 |
+| --- | --- |
+| 目录和设置页 | 本机 Codex 列出 9 个可选模型，Grok 列出 59 个具体 ID。用真实目录在 Edge 预览页保存、重开和清空，核对两名 Codex 成员各自的 6 档和 5 档下拉项，以及 Grok 4 档。另用 DSH `--dump-config` 核对测试补丁里的成员与验收员字段。 |
+| 同类 CLI 独立参数 | 板 `c5eb3729-16ff-4752-b2bf-88c75215a35b`。Codex `gpt-6.2-sol / low` 和 `gpt-6-luna / medium` 分别写入独立文件，Grok `grok-4.7 / medium` 复核。#5、#6 报告，#7、#8 通过。初次收队缺少多成员说明，复查两文件并记录无需合并的理由后，投影回放 #9 收队。 |
+| 规则提案与留空 | 板 `79d9dd7f-34b2-4618-81e4-2e1b559efd58`。按提案同名派工，Grok `grok-4.6 / low` 读取测试文件，Codex 验收时启动参数中没有模型与强度标志。#5 报告，#6 通过，#7 收队。 |
+
+记录的是启动参数和任务结果。Grok 没有返回逐模型的强度确认，未宣称所有目录组合均实际生效。
+
+模型配置开发完成后，`pnpm run check`、`pnpm run guard`、`git diff --check` 均通过。`pnpm test` 共 667 项，637 项通过、30 项浏览器用例按开关跳过。另跑 `pnpm run test:browser`，Edge 44 项全部通过。
+
+## 早期 CLI 接入实测（模型设置开发前）
+
+Windows，代码基线 `96d97ca` 加本地改动，DSH 0.4.0-rc.2 独立 Web profile，协调者 DeepSeek-V4.1-Flash / High，Codex CLI 0.180.0-alpha.5.1，Grok 2.0.31。临时 Git 仓库 `D:\git_proj\TE\pod`。通过会话持久化记录核对板号、复核和结束状态。联调期间仅在临时测试配置中允许 Windows Grok 无沙箱运行，结束后已关闭配置开关。未开启全权限。
+
+| 用例 | 真实执行链 | 板号 | 报告 → 复核 → 收队 | 检查与结果 |
+| --- | --- | --- | --- | --- |
+| T-E2E-15 | DSH → Grok | `d83a5614-9bd0-4337-a0ee-b584a67ddea3` | #4 → #6 pass → #8 | Grok 重跑 `Get-Content web-note.txt`，输出 WEB-OK。DSH 自检和 Git 命令遇 Windows ACL 错误，拒绝提权后由宿主终端只提交此文件 `911c322`。 |
+| T-E2E-02 | Codex → Codex | `28236362-8294-4a12-8a98-13a2c5f56749` | #4 → #5 pass → #7 | 两个独立进程分别创建、自检和复核 `web-codex.txt`，结果 TE-CODEX-OK。宿主终端只提交此文件 `15665d7`。 |
+| T-E2E-04 | DSH → Codex | `17dc277a-087e-4f9f-9456-d67b63337d6e` | #4 → #6 pass → #7 | DSH 读取 `web-note.txt`，Codex 独立重跑 Get-Content，退出 0，输出 WEB-OK。无改动。覆盖 pass，未专门验收 changes 返工闭环。 |
+
+- Node 24.16.0 下 `pnpm run check`、`pnpm run guard` 通过。默认套件 657 项，628 通过、29 项浏览器用例按开关跳过。单独运行 `pnpm run test:browser`，修复原生全屏与 React 按钮更新的时序问题后，Edge 43 项全部通过。
+- `test/runtime-cli.test.js` 已移除旧 projection shim，现直接回放原生讨论板事件。自动化覆盖同时到达的报告、重试和验收员交接。
+- 另在 Node 测试宿主中运行真实进程与真实 board projection，Codex → Grok（`27198df6-76cd-462c-9c99-5a3e463640d1`）和 Grok → Codex（`0b2c6dbd-ce7a-402c-9ba4-b8c7bb0ec6c6`）均为 #4 report、#5 pass、#6 finish。与上表 Web 宿主证据分开统计。
+- Windows 沙箱测试目录为 `TE\sandbox\project`。Codex 仅传 -s 时曾退回只读，指定非提权沙箱后可在项目中写入。只读档项目内写入、工作区档父目录写入均被拒绝。Grok 明确警告沙箱未生效，工作区档能写父目录。只读档的写请求因无法审批取消，不能证明隔离。插件因此拦截 Windows Grok 只读，在工作区写入档要求确认风险。
+- 两种真实 CLI 均实测运行中取消和 500 ms 超时。共享 runner 的父子进程清理另有自动化测试。尚未在运行中重启真实宿主，未测试全权限。
+- Harness headless 入口已加载插件，账号路由返回 ACCOUNT_SIGN_IN_REQUIRED，默认 API 路由返回 MISSING_CREDENTIAL。Web 版账号路由可用。agy 仍为 Mock。
 
 ---
 
@@ -23,8 +46,9 @@
 6. [手工 E2E 操作剧本与证据记录](#6-手工-e2e-操作剧本与证据记录)
 7. [进入 / 退出标准与阻塞条件](#7-进入--退出标准与阻塞条件)
 8. [与 CI / 发布检查的关系](#8-与-ci--发布检查的关系)
-9. [当前状态与未执行项](#9-当前状态与未执行项)
-10. [后续需要补测/修改的清单（Next / Follow-ups）](#10-后续需要补测修改的清单next--follow-ups)
+9. [历史基线与未执行项](#9-历史基线与未执行项110)
+10. [1.1.0 基线补测清单](#10-110-基线补测清单进展见文首)
+11. [GROK CLI 测试](#11-grok-cli-测试)
 
 ---
 
@@ -108,7 +132,7 @@
 | 宿主 DSH | **0.4.x**（调查基线 0.4.0-rc.2）用于 CLI E2E；**0.3.x** 用于降级验证 | 外部子代理扩展点 `ctx.subagents.registerProvider()` 仅 0.4.x 调查确认 |
 | 浏览器 | 真实 Edge（UI 用例，沿用 `tools/browser-check.mjs` / `TESTING.md`） | 仅 fake Remote 不证明真实渲染 |
 | 操作系统 | **Windows 10/11（主要）**；POSIX（Linux/macOS）作为补充兼容验证 | 进程树、`.cmd` 包装、编码在 Windows 风险最高 |
-| 真实 CLI（仅 E2E） | 本机安装的 `codex` 与 `agy`，**由用户本人登录**；执行前只读记录版本与 help 摘要 | 截至编写时：`codex-cli 0.180.0` 在 PATH；`agy` 不在 PATH；均未验证登录/真实调用 |
+| 真实 CLI（仅 E2E） | 本机安装的 `codex`、`agy` 与（Grok 验收时）`grok`，**由用户本人登录**；执行前只读记录版本与 help 摘要 | 截至 2026-12-31：`codex-cli 0.180.0` 在 PATH；`agy` 不在 PATH；`grok` 不在 PATH。已装 Grok Build 桌面版 `3.37.9`（`grok-build`）和 `agent` `2026.11.19-f005e9d`，二者都不能代替 `grok`。均未验证登录/真实调用 |
 | 自动化依赖 | 除仓库 `package.json` 已有依赖外，测试不新增需要联网的依赖；fake CLI 只需 Node 与 Windows cmd/shell | 不引入真实 CLI npm 包作为测试依赖 |
 
 ### 2.2 安全约束（所有测试适用）
@@ -129,9 +153,12 @@ git rev-parse HEAD && git status --porcelain
 npm ci --ignore-scripts        # 干净检出时（若依赖已就绪可跳过，记录实际执行）
 codex --version                 # 期望 exit 0、输出真实版本；仅 E2E 需要
 agy --version                   # 期望 exit 0；当前可能 not found → 记录 blocked，不得伪造
+grok --version                  # 仅 Grok E2E 需要；当前 not found → 记录 blocked，不得伪造
+grok-build --version            # 桌面版启动器；有输出也不代表 grok CLI 可用
+agent --version                 # 旧版 agent CLI；有输出也不代表 grok CLI 可用
 ```
 
-> 具体 `codex`/`agy` 非交互 flag 以安装后 `--help` 为准；本计划命令模板中的参数是建议，不是已验证事实。
+> 具体 `codex` / `agy` / `grok` 非交互 flag 以安装后 `--help` 为准；本计划命令模板中的参数是建议，不是已验证事实。`grok-build --version` 或 `agent --version` 有输出，只说明桌面版或旧版 agent 在，不说明 `grok` TUI 可用。
 
 ---
 
@@ -301,22 +328,25 @@ agy --version                   # 期望 exit 0；当前可能 not found → 记
 
 ### 4.7 T-E2E：真实 CLI 手工端到端（当前 blocked）
 
-> 以下全部需要真实安装并**已由用户登录**的 `codex` 与 `agy`、真实 DSH 0.4.x 宿主与（真实 CLI 适配器实现的）本地插件构建。**当前状态：blocked**（真实 CLI 适配器未实现；`agy` 未安装；登录态未验证；E2E 未执行；v1.1.0 仅为 Mock 预览）。执行时按 §6 记录版本、OS、commit、板号与结果，禁止记录凭据。
+> 真机使用独立 profile、已登录 CLI 与临时仓库。本轮结果见文首。未列出的旧版 blocked 记录仍需专项验证。
 
 | ID | 场景 / 前置 | 输入 / 操作 | 预期结果 | 方式 | 优先级 | 当前状态 |
 | --- | --- | --- | --- | --- | --- | --- |
-| T-E2E-01 | 真实环境预检 | 只读运行 `codex --version`、`codex exec --help`、`codex login status`（如存在）、`agy --version`、`agy --help`；记录版本与路径 | 两个 CLI 可执行、help 可用；已登录（或明确记录未登录为阻塞）；参数与本计划/方案校正项一致并回写文档 | 手测 | P0 | **blocked**（时点：codex-cli 0.180.0 在 PATH；agy 未找到；登录未验证） |
-| T-E2E-02 | Codex 最小 worker 闭环 | 隔离配置/临时 Git 仓库；设置执行方式/权限（默认 workspace-write）；`/swarm` 或 `swarm_assign` 一个 `executor:'codex'` worker，brief 为极小任务（如在临时仓库创建/修改一个文件并运行一条命令）；配 verifier（DSH 或 CLI） | CLI 真实修改工作区文件；讨论板出现该成员 report（含 changes/checks/notRun，提交按协议）；verifier review `pass`；协调者 `swarm_finish`；版本/板号记录完整 | 手测 | P0 | **blocked** |
+| T-E2E-01 | 真实环境预检 | 只读运行 `codex --version`、`codex exec --help`、`codex login status`（如存在）、`agy --version`、`agy --help`；记录版本与路径 | 两个 CLI 可执行、help 可用；已登录（或明确记录未登录为阻塞）；参数与本计划/方案校正项一致并回写文档 | 手测 | P0 | Codex 已登录，agy 未实测 |
+| T-E2E-02 | Codex 最小 worker 闭环 | 隔离配置/临时 Git 仓库；设置执行方式/权限（默认 workspace-write）；`/swarm` 或 `swarm_assign` 一个 `executor:'codex'` worker，brief 为极小任务（如在临时仓库创建/修改一个文件并运行一条命令）；配 verifier（DSH 或 CLI） | CLI 真实修改工作区文件；讨论板出现该成员 report（含 changes/checks/notRun，提交按协议）；verifier review `pass`；协调者 `swarm_finish`；版本/板号记录完整 | 手测 | P0 | 通过，见文首 |
 | T-E2E-03 | agy 最小 worker 闭环 | 同 T-E2E-02，executor=`agy` | 同 T-E2E-02 | 手测 | P0 | **blocked** |
-| T-E2E-04 | Codex 作为 verifier | 已有 DSH worker 的 report；`verifier_route:{executor:'codex'}` | CLI verifier 实际核查（inspect/rerun）并输出合法 review JSON；板面记录；`pass` 至少含 confirmed；`changes` 能退回并触发 worker 修复 | 手测 | P1 | **blocked** |
+| T-E2E-04 | Codex 作为 verifier | 已有 DSH worker 的 report；`verifier_route:{executor:'codex'}` | CLI verifier 实际核查（inspect/rerun）并输出合法 review JSON；板面记录；`pass` 至少含 confirmed；`changes` 能退回并触发 worker 修复 | 手测 | P1 | pass 通过，返工待专项验证 |
 | T-E2E-05 | agy 作为 verifier | 同 T-E2E-04，executor=`agy` | 同 T-E2E-04 | 手测 | P1 | **blocked** |
-| T-E2E-06 | read-only 权限真机 | 设置 `read-only`；派一个需要写文件的 CLI worker（临时仓库） | CLI 写操作被其沙箱拒绝或 worker 如实报告只有只读；仓库无未授权改动；不自动提权、不伪造成功报告；成员按失败/如实报告处理 | 手测 | P1 | **blocked** |
+| T-E2E-06 | read-only 权限真机 | 设置 `read-only`；派一个需要写文件的 CLI worker（临时仓库） | CLI 写操作被其沙箱拒绝或 worker 如实报告只有只读；仓库无未授权改动；不自动提权、不伪造成功报告；成员按失败/如实报告处理 | 手测 | P1 | Codex 通过，Windows Grok 无强制隔离 |
 | T-E2E-07 | danger-full-access 显式开启 | 设置页显式选择 danger（二次确认）；在隔离临时目录做极小运行；之后切回 workspace-write | 未确认前不能保存/生效；显式保存后才有对应参数；默认/普通任务不携带危险参数；切回后恢复；仅隔离目录验证 | 手测 | P1 | **blocked** |
-| T-E2E-08 | 真实取消/超时 | 派一个耗时较长的 CLI worker；用 `/swarm stop` 或极短超时 | CLI 进程树被终止（任务管理器/`tasklist` 确认无残留）；成员按停止/暂停处理；无迟到报告；其他成员/会话正常 | 手测 | P0 | **blocked** |
+| T-E2E-08 | 真实取消/超时 | 派一个耗时较长的 CLI worker；用 `/swarm stop` 或极短超时 | CLI 进程树被终止（任务管理器/`tasklist` 确认无残留）；成员按停止/暂停处理；无迟到报告；其他成员/会话正常 | 手测 | P0 | 两种适配器真机超时、取消已测，宿主操作待专项验证 |
 | T-E2E-09 | 未登录/认证失效路径 | 在隔离的临时用户配置（不修改用户真实认证目录/不删除凭据）或未登录机器上尝试极小 CLI 调用 | CLI 明确报认证错误并退出；插件 paused + notice、提示用户登录；不自动打开/完成登录；不卡住（超时兜底）；不写报告 | 手测（仅安全隔离环境） | P1 | **blocked** |
 | T-E2E-10 | DSH 0.3.x 降级真机 | 在声明兼容的 0.3.x 宿主打开插件设置与普通 DSH 轮次 | 插件加载正常；CLI 执行器显示不可用/原因；DSH 路由全部正常；不崩溃 | 手测 | P1 | **blocked**（环境依赖） |
 | T-E2E-11 | Windows 中文/CRLF 真机 | 中文 prompt 与中文文件内容、CRLF 行尾、`.cmd` 包装的 codex | 中文不乱码；最终 JSON 解析正确；报告与提交内容正确；`.cmd` 包装可启动 | 手测 | P1 | **blocked** |
 | T-E2E-12 | 运行中重启宿主 | CLI worker 运行中重启/关闭并重开 DSH | 重开后该成员为 paused + 明确原因；不自动重跑、不产生重复/伪造报告；DSH 成员恢复行为不变；临时进程无残留（如 OS 未清理则记录） | 手测 | P1 | **blocked** |
+| T-E2E-13 | Grok 真实环境预检 | 只读运行 `grok --version`、`grok --help`；记录版本与路径。同时确认没有把 `grok-build` / `agent` 误当成 `grok` | `grok` 可执行、help 可用；已登录或明确记录未登录为阻塞 | 手测 | P0 | **通过**（2027-01-01：`grok 2.0.31` 在 `C:\Users\15893\.grok\bin\grok.exe`；登录后 `whoami` 为已登录） |
+| T-E2E-14 | Grok 最小 worker 闭环 | 同 T-E2E-02，executor=`grok` | 同 T-E2E-02 | 手测 | P0 | **通过**（隔离仓库 `C:\Users\15893\AppData\Local\Temp\whale-grok-e2e`；board `144b229b-d911-411a-bee6-0548a50930a7`；`@grok-notes` `CLI: grok`；commit `ddf19cd`；report `#9`；DSH verifier `#10` pass；finish `#11`。首次汇报因空 `checks.output` 暂停后重报） |
+| T-E2E-15 | Grok 作为 verifier | 同 T-E2E-04，executor=`grok` | 同 T-E2E-04 | 手测 | P1 | 通过，见文首 |
 
 ---
 
@@ -348,9 +378,11 @@ test/fixtures/cli/                       # 可选：只放源码样例/生成器
   codex            # POSIX: #!/bin/sh + exec node ...（chmod +x）
   agy.cmd
   agy
+  grok.cmd
+  grok
 ```
 
-Windows 包装器注意：`.cmd` 中路径加引号并转义；测试 prompt 经 stdin 传入（避免 `%`/`&` 等 cmd 元字符问题）；如需测 argv 中含空格/特殊字符，用例应明确说明经安全转义。
+Windows 包装器注意：`.cmd` 中路径加引号并转义；Codex 测试 prompt 经 stdin 传入（避免 `%`/`&` 等 cmd 元字符问题）；Grok fake 在 `--help` 确认前，按 GitHub 用户指南从 `--prompt-file` 读提示词，不假装支持 stdin prompt；如需测 argv 中含空格/特殊字符，用例应明确说明经安全转义。fake 可执行名必须是 `grok` / `grok.cmd`，不要做成 `grok-build` 或 `agent`。
 
 ### 5.3 fake CLI 模式矩阵（建议）
 
@@ -378,6 +410,8 @@ Windows 包装器注意：`.cmd` 中路径加引号并转义；测试 prompt 经
 | `slow-ok` | 延迟 N ms 后输出合法结果；用于并发/取消/迟到输出测试 |
 | `codex-jsonl` | 模拟 `--json` JSONL 噪事件 + 写 `--output-last-message` 文件（文件路径由 fake 从 argv 解析） |
 | `agy-envelope-ok` / `agy-envelope-bad-status` / `agy-envelope-truncated` | 模拟 agy JSON 信封 `SUCCESS`/非 `SUCCESS`/截断 |
+| `grok-json-ok` / `grok-json-error` / `grok-json-truncated` | 模拟 Grok `--output-format json` 成功信封（含 `text` / `stopReason`）、`type:error`、截断 JSON |
+| `grok-prompt-file` | 从 `--prompt-file` 读取提示词并回显长度 / hash；若误走 stdin 则失败 |
 
 ### 5.4 样例数据
 
@@ -410,6 +444,10 @@ Windows 包装器注意：`.cmd` 中路径加引号并转义；测试 prompt 经
    codex exec --help
    agy --version
    agy --help
+   grok --version
+   grok --help
+   grok-build --version
+   agent --version
    ```
    如某 CLI 未安装或未登录：把对应 E2E 记为 **blocked**，继续执行其余可用项并如实记录；不要尝试绕过登录。
 3. 按 `TESTING.md` 准备本地插件安装/预览环境；修改设置前记录原配置（或使用隔离 profile）。
@@ -445,7 +483,8 @@ Windows 包装器注意：`.cmd` 中路径加引号并转义；测试 prompt 经
 被测版本与 commit：@tigaly/dsh-whale-pod <version> @ <commit>
 环境：<OS 版本> / Node <version> / DSH <version> / 真实 Edge（UI 用例）
 CLI：codex <version>（<安装方式，无路径敏感信息问题则写路径>）；
-     agy <version>（同上）；登录状态：<已登录/未登录/未确认>（只记录状态）
+     agy <version>（同上）；
+     grok <version>（同上）；登录状态：<已登录/未登录/未确认>（只记录状态）
 自动化：npm test -> <tests/pass/fail/skipped 摘要>；npm run check -> exit 0；
         guard-shortcuts --require-diff -> exit 0；check-metadata -> exit 0；
         browser-check -> <结果/是否跳过>
@@ -545,15 +584,15 @@ E2E 记录：
 
 ---
 
-## 9. 当前状态与未执行项
+## 9. 历史基线与未执行项（1.1.0）
 
 | 项 | 当前状态（2026-12-31，v1.1.0） |
 | --- | --- |
 | CLI 模式实现 | **Mock 垂直切片已实现**（v1.1.0，master `af69b7e`）：配置 / 板 / options、设置页执行方式、`src/cli-mock.js`、runtime / tools Mock 分支；真实 CLI adapter 未实现 |
 | 本计划的自动化用例 | **部分实现并已有结果**：T-CFG（除 T-CFG-13）、T-CLI-RUN（仅 Mock 运行契约，真实 runner 未实现）、T-OUT（report / review 解析与严格校验；`post` 未支持）、T-RT（Mock 分支）、T-UI·OPT（Mock / VM harness；真实 Edge 43/43 已由 `release:check` 覆盖，见 §10 F-06）、T-REG（全量回归通过）；详见 §1.1.2 与 §10 |
-| 真实 CLI 安装 | `codex-cli 0.180.0` 在 PATH（仅只读 `--version` / `exec --help`）；`agy` 不在 PATH（本轮未改变） |
+| 真实 CLI 安装 | `codex-cli 0.180.0` 在 PATH（仅只读 `--version` / `exec --help`）；`agy` 不在 PATH；`grok` 不在 PATH。已装 Grok Build 桌面版 `3.37.9`（`grok-build`）与 `agent` `2026.11.19-f005e9d`，均不能代替 `grok` |
 | 登录态 | **未验证**；插件不自动化登录；Mock 不需要登录 |
-| 真实 CLI 调用 / E2E | **未执行 / blocked**（T-E2E-01…12 全部 blocked；真实 adapter 未实现，未做真实 prompt / 输出 / 权限 / 取消） |
+| 真实 CLI 调用 / E2E | **未执行 / blocked**（T-E2E-01…15 全部 blocked；真实 adapter 未实现，未做真实 prompt / 输出 / 权限 / 取消；Grok 见 §11） |
 | 原型验证 | 已合并的 Mock 切片经 637/608/0/29 全量测试、定向 45/45、验收者 8 文件 200/200 与仓库外真实模块合并冒烟 34/34 验证；真实宿主 / 真实 CLI 仍未验证 |
 | 本测试方案自身 | 随 v1.1.0 文档收尾更新：新增 §1.1 当前覆盖与结果、§10 后续补测清单与 §9 状态；docs / version 变更按 `npm run check`、全量 `npm test`、guard 实跑记录（见 §1.1.1） |
 
@@ -561,7 +600,7 @@ E2E 记录：
 
 ---
 
-## 10. 后续需要补测 / 修改的清单（Next / Follow-ups）
+## 10. 1.1.0 基线补测清单（进展见文首）
 
 > 按优先级排列；P0 为真实 CLI 接入 / 发布前必须完成，P1 为正式可用前应完成，P2 可后续迭代。每项完成后把证据（命令、结果、环境、commit、板号）回填本方案 §1.1 / §4.7 对应状态。
 
@@ -579,3 +618,40 @@ E2E 记录：
 | F-10 | Mock → 真实 CLI 的契约 / 回归切换 | **未开始**：当前只有 `options.cliMock` 接缝，无真实 adapter；`options.executors` 标签与 `proposalText` 含 `(mock)` | P0 | F-01 / F-02 / F-04 / F-05 完成；真实 adapter 实现同一 `invoke(request, signal)` 契约（或等价 provider 接缝） | 真实路径不再输出 `[mock-cli]` / `not_run` 占位；真实 report / review 仍经 `parseCliResult` 严格校验与 `board.report()` / `review()` 门；`npm test` 全量回归（637+）与 DSH 缺省路径不变；UI / Remote 去掉 Mock 标签（或按真实 available 显示）；失败 / 取消 / 重启语义与 Mock 一致或更严格 |
 | F-11 | 发布验证（版本 / 打包 / 安装 / 真机） | **进行中**：版本 1.1.0 / lockfile 1.1.0 / CHANGELOG 与文档已就绪；`npm run release:check` 已在 `1bbd0e3` 由 @verifier-2 #38 与 @audit-release-110 #40 实跑通过（真实 Edge 43/43 BROWSER PASS、lockfile 1.1.0 PASS、Host rc SKIP）；发布前审计发现两份 CLI 文档未列入 `package.json files[]`、安装包内 README 相对链接悬空，本轮已显式加入并复跑 `npm pack --dry-run --json` 验证；尚未 `npm publish` / 安装到隔离 profile，发布前 / 发布后按发布流程复跑 `release:check` 与 pack | P0 | 协调者合并本修复 → 发布者决定 push / publish；隔离 profile / 真实 DSH | `npm run release:check` 复跑通过（真实 Edge、lockfile、Host 通道结果如实记录）、`npm pack --dry-run --ignore-scripts --json` 包含两份 CLI 文档与 `src/cli-mock.js` 且不含 `docs/google/` / `test/`、隔离 profile 安装 `1.1.0` 后设置页显示 Mock 选项并能跑 Mock 闭环；README / TESTING / CHANGELOG / 两文档一致；真实 E2E 仍 blocked 时发布说明明确 Mock 预览并不得宣称真实 CLI 已上线 |
 | F-12 | 真实 CLI 的后续能力（`post` 输出、多轮 / 续聊 / 流式 / 会话恢复、并发上限、额外参数、诊断文件策略、共享 `config-policy.js`） | **未实现 / 待决定** | P2 | 用户确认 MVP 边界与方案 §8.5 open questions；真实 adapter 基础可用 | 按决定补契约与测试；若不在近期范围，在 README / 方案中保持明确的「不支持」说明，不静默回退或伪造 |
+| F-13 | GROK CLI 契约、adapter 与最小闭环（T-E2E-13 / T-E2E-14 / §11） | **部分完成**：adapter 已实现；DSH 0.4 可加载并派工；登录后 T-E2E-14 worker 闭环已通过。T-E2E-15、Windows 沙箱强制、取消/超时仍未验收 | P1 | 补跑 T-E2E-15；其余 P1 真机项按环境补测 | 配置 / 派工接受 `{executor:'grok'}`；fake 覆盖 prompt 文件、JSON 信封、失败终态；真机最小闭环通过并记录版本 / 板号；未完成 verifier 与其余门槛前不得宣称已完整支持 GROK CLI |
+
+---
+
+## 11. GROK CLI 测试
+
+> 参见[接入方案 §10](./CLI-MODE-PLAN.zh.md#10-grok-cli-支持)。
+
+### 11.1 当前状态
+
+| 项 | 状态 |
+| --- | --- |
+| 代码 / 设置页 | 已接受并展示 `grok`；Codex 也已接入真实进程，agy 仍为 Mock |
+| 本机 `grok` | `2.0.31` 已安装，`--help` 已校准；登录后 `whoami` 为已登录 |
+| 自动化 | `test/cli-grok.test.mjs` 用 fake spawn 覆盖参数、prompt 文件、JSON 信封、失败终态 |
+| 真机 E2E | T-E2E-13 通过；T-E2E-14 通过（report `#9` / review `#10` / finish `#11`）；T-E2E-15 通过（报告 #4、验收 #6、收队 #8） |
+
+### 11.2 适配器自动化用例
+
+| ID | 场景 | 预期 | 方式 | 优先级 | 当前状态 |
+| --- | --- | --- | --- | --- | --- |
+| T-GROK-01 | 配置接受 `{executor:'grok'}`，拒绝与 provider/model 混用、拒绝 narrator | 与现有 CLI 路由规则一致 | 自动 | P0 | 已覆盖 |
+| T-GROK-02 | `buildInvocation` 使用安装后校准的 headless 参数；在 `--help` 确认前，建议模板为 `--prompt-file`、`--cwd`、`--sandbox`、`--output-format json`、`--no-auto-update` | 不走 stdin prompt；默认不带 `-m` / `--always-approve` / resume；不调用 `grok-build` 或 `agent` | 自动 | P0 | 已覆盖 |
+| T-GROK-03 | 三档权限映射 | `read-only`→`--sandbox read-only`；`workspace-write`→`--sandbox workspace`；`danger-full-access` 仅显式开启 | 自动 | P0 | 已覆盖 |
+| T-GROK-04 | JSON 信封解析 | 成功取 `text` 或 `structured_output`；`type:error`、截断、缺终态、非正常 `stopReason` 均失败 | 自动 | P0 | 已覆盖 |
+| T-GROK-05 | 临时 prompt 文件 | 长中文 prompt 完整传入；结束后删除；路径与内容不写板 | 自动 | P0 | 已覆盖 |
+| T-GROK-06 | 未安装 / 不可用预检 | 保存配置只做形状校验；派工拒绝并给原因；不回退到 DSH / Codex / agy。仅有 `grok-build` 或 `agent` 时仍视为 `grok` 不可用 | 自动 | P0 | 已覆盖 |
+| T-GROK-07 | 设置页选项 | 实现后显示 Grok 选项；Mock 阶段必须带 Mock 标签 | 自动 + Edge | P1 | 设置页组件已测 |
+
+Grok 的超时、取消、进程树、环境清洗复用 T-CLI-RUN 共享 runner 用例，但 fake 可执行名必须是 `grok` / `grok.cmd`。
+
+### 11.3 真机注意
+
+- 先按方案 §10.2 安装 **TUI / 统一 CLI**（命令必须是 `grok`），并由用户登录；只记录版本与登录状态。只装桌面版不够。
+- 用安装后的 `grok --help` 校准 §10.4 模板，把差异回写方案文档。不要用 `grok-build --help` 或 `agent --help` 代替。
+- Windows 上必须单独记录 `--sandbox` 是否实际限制写入；本机 Grok 2.0.31 未能强制限制写入，详见文首。
+- 最小闭环剧本同 §6.2，把 executor 换成 `grok`。

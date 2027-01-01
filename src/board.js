@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { z } from 'zod'
 import { namePattern, validAlias } from './alias.js'
 import { briefOf, briefVersion, currentPass, currentReport, deliveryFacts, indexHistory, recordedVerdict, reviewOf, revisionPrefix } from './facts.js'
+import { cliRouteLabel, cliSelection } from './cli-models.js'
 import { isCliExecutor } from './config.js'
 
 export const EVENT = 'plugin:dsh-agy-swarm/change'
@@ -11,14 +12,18 @@ export const LEAD = 'coordinator'
 export const MONITOR = 'monitor'
 const nameSchema = z.string().regex(namePattern)
 // 路由既可以是旧 DSH 形状 { provider, model, reasoningEffort? }，也可以是 CLI 形状
-// { executor: 'codex' | 'agy' }。旧板没有 executor 字段照常回放；混用字段/未知 executor
+// { executor: 'codex' | 'agy' | 'grok' }。旧板没有 executor 字段照常回放；混用字段/未知 executor
 // 在这里同样被拒绝，避免投影把非法路由悄悄当成 DSH。
 const routeSchema = z.object({
   provider: z.string().optional(),
   model: z.string().optional(),
   reasoningEffort: z.string().optional(),
-  executor: z.enum(['dsh', 'codex', 'agy']).optional(),
+  cliModel: z.string().optional(),
+  cliReasoningEffort: z.string().optional(),
+  executor: z.enum(['dsh', 'codex', 'agy', 'grok']).optional(),
 }).superRefine((route, ctx) => {
+  try { cliSelection(route.executor, route) }
+  catch (error) { ctx.addIssue({ code: 'custom', message: error.message }) }
   if (isCliExecutor(route.executor)) {
     if (route.provider !== undefined || route.model !== undefined || route.reasoningEffort !== undefined) {
       ctx.addIssue({ code: 'custom', message: 'CLI executor routes cannot include provider, model or reasoningEffort.' })
@@ -29,6 +34,7 @@ const routeSchema = z.object({
     ctx.addIssue({ code: 'custom', message: 'A DSH route requires provider and model.' })
   }
 }).transform(route => {
+  if (isCliExecutor(route.executor)) return { executor: route.executor, ...cliSelection(route.executor, route) }
   if (route.executor !== 'dsh') return route
   const { executor: _dsh, ...rest } = route
   return rest
@@ -96,6 +102,9 @@ const postSchema = z.object({
   no: z.number().int().positive(), at: z.string(), from: z.string(), to: z.array(z.string()),
   kind: z.enum(['goal', 'brief', 'post', 'report', 'review', 'monitor', 'notice', 'finish']),
   text: z.string(), fact: factSchema.optional(),
+  // Store the selected CLI candidates with the proposal. Never infer a route
+  // from prose, later rule edits or an unrelated member with the same job.
+  cliCandidates: z.array(z.object({ name: nameSchema, role: z.enum(['worker', 'auditor']), route: routeSchema })).optional(),
 })
 const boardSchema = z.object({
   id: z.string(), title: z.string(), objective: z.string(),
@@ -211,18 +220,19 @@ export function openBoard(root, objective) {
  *
  * Old DSH routes keep their exact shape (no executor key is added; an explicit
  * executor:'dsh' is treated as DSH and stripped). CLI routes serialize as the
- * canonical `{ executor }` and reject any mixed DSH fields fail-closed.
+ * canonical `{ executor, cliModel?, cliReasoningEffort? }` and reject any mixed DSH fields fail-closed.
  */
 function copyRoute(route) {
   if (!route || typeof route !== 'object') return route
   const executor = route.executor
   if (executor === undefined || executor === null || executor === '' || executor === 'dsh') {
+    cliSelection(executor, route)
     if (executor === undefined) return route
     const { executor: _dsh, ...rest } = route
     return rest
   }
   if (!isCliExecutor(executor)) {
-    throw new Error(`Invalid route executor "${String(executor)}": expected dsh, codex or agy.`)
+    throw new Error(`Invalid route executor "${String(executor)}": expected dsh, codex, agy or grok.`)
   }
   const mixed = ['provider', 'model', 'reasoningEffort'].some(key => {
     const value = route[key]
@@ -231,7 +241,7 @@ function copyRoute(route) {
   if (mixed) {
     throw new Error(`Invalid route: executor "${executor}" cannot be combined with provider, model or reasoningEffort.`)
   }
-  return { executor }
+  return { executor, ...cliSelection(executor, route) }
 }
 
 /**
@@ -785,7 +795,7 @@ export function boardText(board, { after = 0, member: filter, limit = 40, latest
   const history = indexHistory(board)
   const roster = board.members.map(m => {
     const verdict = m.report ? recordedVerdict(m, history.forMember(m)) : m.verdict
-    const routeLabel = isCliExecutor(m.route?.executor) ? 'CLI: ' + m.route.executor : m.route?.model
+    const routeLabel = isCliExecutor(m.route?.executor) ? cliRouteLabel(m.route) : m.route?.model
     const info = [m.role, m.state, routeLabel, m.reviewer && 'review @' + m.reviewer, m.briefNo && 'brief #' + m.briefNo,
       m.group && 'group @' + m.group, m.report && `#${m.report} ${verdict}`, m.fault, m.checkout?.path ?? m.cwd].filter(Boolean)
     return `@${m.name}  ${info.join(' · ')}`
