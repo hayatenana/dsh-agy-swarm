@@ -64,7 +64,7 @@ dsh plugin --profile <profile> add @tigaly/dsh-whale-pod@latest
 - **规模与安全**：`maxWorkersPerRound` 1–32（默认 8，超限整批拒绝，不会先建半支队伍）；`blockedModels` 黑名单一行一条 `provider/model`，按第一个 `/` 分隔、大小写敏感精确匹配，最多 64 条，命中时拒绝保存该规则、也拒绝此后的唤醒与换模。
 - **匹配规则**：关键词为大小写不敏感的字面量子串，`任一 / 全部` 决定单条规则怎样命中，多条命中按顺序合并成员，重名角色自动加 `-2` 后缀。
 
-### 本机 CLI 执行方式（开发版）
+### 本机 CLI 执行方式（1.1.1）
 
 worker、verifier、auditor 可以选择 **Codex CLI** 或 **Grok CLI**。两者都会启动真实进程，使用本机登录账号，可能消耗额度并修改文件。模型和推理强度可按成员指定，留空时分别沿用本机默认值。仅 agy 仍为 Mock。**从 1.1.0 预览升级前请检查已有 Codex 规则和角色默认值**，原有 `executor: codex` 会开始真实执行。
 
@@ -158,6 +158,8 @@ dsh --profile <profile> --dump-config   # 应只有一条：id: agy-swarm / name
 
 `legacy` 线冻结在 0.8.15，不再跟进新功能；新功能只进 `latest`。两条线的完整改动记录见 [变更记录](CHANGELOG.md)，代码以本仓库 `master` 为准。
 
+当前 `latest` 线为 **1.1.1**（2027-01-01）：Codex CLI 与 Grok CLI 为真实本机执行，agy 仍为 Mock；从 1.1.0 升级前请阅读 [1.1.1 升级警示](CHANGELOG.md#111--2027-01-01--正式版)。
+
 ## 已知边界
 
 - 正在 `running` 的回合不会被追溯打断：不投递、不推进游标、不发新帖，下一次投递/激活时才按黑名单拦。
@@ -174,7 +176,7 @@ dsh --profile <profile> --dump-config   # 应只有一条：id: agy-swarm / name
 
 - [交接与发布 SOP](https://github.com/tigaly/dsh-agy-swarm/blob/master/docs/HANDOFF.zh.md)：发布位、安装/回滚、迁移与已知坑
 - [架构设计](https://github.com/tigaly/dsh-agy-swarm/blob/master/docs/ARCHITECTURE.zh.md)：Host/Client 分层、投影与 Remote 契约
-- [CLI 模式接入方案（Codex / Grok 开发版）](docs/CLI-MODE-PLAN.zh.md) · [CLI 模式测试方案（当前覆盖与后续补测清单）](docs/CLI-MODE-TEST-PLAN.zh.md)
+- [CLI 模式接入方案（Codex / Grok，1.1.1）](docs/CLI-MODE-PLAN.zh.md) · [CLI 模式测试方案（当前覆盖与后续补测清单）](docs/CLI-MODE-TEST-PLAN.zh.md)
 - [异机验收](TESTING.md) · [组队预演](https://github.com/tigaly/dsh-agy-swarm/blob/master/docs/simulate.md) · [PR 验收单导出](https://github.com/tigaly/dsh-agy-swarm/blob/master/docs/ACCEPTANCE.zh.md)
 - [推荐功能 TODO](docs/功能TODO.md)
 - [变更记录](CHANGELOG.md)：0.7.x 起逐版本记录；更早版本的细节在 git 历史里
@@ -194,6 +196,8 @@ dsh --profile <profile> --dump-config   # 应只有一条：id: agy-swarm / name
 
 - **[@krysta1-maii](https://github.com/krysta1-maii)**（[PR #2](https://github.com/tigaly/dsh-agy-swarm/pull/2)、[PR #3](https://github.com/tigaly/dsh-agy-swarm/pull/3)）—— 界面文案与图标重做：围绕「三角色闭环 / 一块讨论板 / 两种开局」重组中英文案，统一术语（通信→讨论板、投递→消息、子代理→子智能体），重绘全套 16×16 细线功能图标与角色头像；随后又补上 8 语种本地化、详情页使用指南与基于角色立绘重绘的预览图。顺带修掉 `swarm_assign` 的 `verify` 参数描述与 `plan()` 实际行为不符（旧描述称「三人以上才派验收员」，实际 auto 与 separate 同义，会误导模型）。
 - **[@starrimly](https://github.com/starrimly)**（[PR #1](https://github.com/tigaly/dsh-agy-swarm/pull/1)）—— 对话流中的「运行中子智能体」状态行：常驻显示正在跑的子代理数量、展开后列出成员并可直接跳转到对应会话，优先挂载到 `[data-chat-flow]` 末尾、缺该节点时回退到输入框 dock。自带 392 行用例覆盖排序/闪烁、隐藏规则、展开与 Escape、portal 清理与 CSS 关键帧。自 0.9.32 起内置。
+- **[@HanselGretel](https://github.com/HanselGretel)**（[PR #4](https://github.com/tigaly/dsh-agy-swarm/pull/4)，主提交 `76cca0d`）—— 接手 CLI 模式开发：把 Codex CLI 从 1.1.0 的 Mock 预览接到真实本机执行，并新增 Grok CLI 真实执行路径（agy 仍为 Mock）；实现按成员配置 CLI 模型与推理强度、权限档 / 超时 / Windows Grok 无沙箱风险确认，以及配套的运行时、设置页、成员入口与自动化测试、CLI 文档更新。作者自述在 macOS 上用 Chrome 实跑 `SWARM_PREVIEW_BROWSER_TEST=1 npm test` 为 672 通过 / 0 失败 / 1 跳过（Windows 专用项），并用真实 Codex 验证了 DS Web、headless 新任务与会话续跑、DSH 原生成员加 Codex 独立验收的混合流程及 Web 超时暂停；Grok 的自动化使用替身，作者最终 macOS 复测未验证 Grok 登录后的端到端执行。感谢把这条 CLI 路线真正跑通！
+- **[@hansen111](https://github.com/hansen111)**（[PR #4](https://github.com/tigaly/dsh-agy-swarm/pull/4) 的第二个提交 [`88e9826`](https://github.com/tigaly/dsh-agy-swarm/commit/88e9826a6a28c3908174ae428f3c02b1819b28f7)）—— 修复 headless 无界面任务提前退出：协调者等待本轮 CLI 执行与后续验收完成；收紧 CLI 成员的子会话、私信与原地恢复入口，暂停后通过讨论板公开点名重新派工；并把发布预检的路径解析改为 NUL 分隔的 `git diff`/`ls-tree`，修复中文、空格等路径的处理，补充 fork 仓库、进程回收与界面回归测试。与 `@HanselGretel` 为不同的 GitHub 账号，按提交署名并列致谢。
 
 **角色立绘**
 

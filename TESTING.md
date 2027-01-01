@@ -115,7 +115,7 @@ dsh --profile swarm-acceptance
 
 ## 可单独运行的回归用例
 
-从**源码仓库**运行以下命令；发布 tgz 只含发版闸门要用的 `tools/guard-shortcuts.mjs` 与 `tools/browser-check.mjs`，**不含 `test/` 和其余 `tools/` 脚本**（如 `api-push.mjs`），所以不能只解包发布包来跑源码回归。此组用例使用内存会话和受控的子代理接口，覆盖编号、过期复核、返工、重放、容量、提及、暂停和停滞监控。真实 DSH 对话和 Web 界面由上面的步骤覆盖。
+从**源码仓库**运行以下命令；发布 tgz 只含发版闸门要用的 `tools/guard-shortcuts.mjs`、`tools/browser-check.mjs` 与 `tools/check-metadata.mjs`，**不含 `test/` 和其余 `tools/` 脚本**（如 `api-push.mjs`），所以不能只解包发布包来跑源码回归。此组用例使用内存会话和受控的子代理接口，覆盖编号、过期复核、返工、重放、容量、提及、暂停和停滞监控。真实 DSH 对话和 Web 界面由上面的步骤覆盖。
 
 R7 选择 **npm + `package-lock.json`（lockfileVersion 3）**，因为仓库既有脚本和验收命令都使用 npm，不再引入第二套包管理器。前置条件是 Node `>=24.9.0` 与可访问锁文件 registry 的网络；`npm ci` 会严格按锁文件安装 RC 开发依赖，不修改 manifest，也不需要复制任何已有 `node_modules`。
 
@@ -135,6 +135,8 @@ node --loader ./tools/test-loader.mjs --test test/cli-*.test.mjs test/runtime-cl
 ```
 
 自动化测试使用临时程序、替身和真实讨论板投影，无需账号。仅 agy 默认使用 Mock。`WHALE_CLI_MOCK_RESULT` 和 `WHALE_CLI_MOCK_DELAY_MS` 不会把 Codex / Grok 切回 Mock。
+
+2027-01-01 在隔离工作树（PR #4 head `88e9826` + 1.1.1 版本文档收尾）实跑：`npm test` 为 tests 673 / pass 643 / fail 0 / skipped 30（30 项为未设置 `SWARM_PREVIEW_BROWSER_TEST=1` 的真实 Edge opt-in 用例）；`npm run check` exit 0；`node tools/guard-shortcuts.mjs --base v1.0.3` 为 `GUARD PASS`。真实 CLI 的 PR 自述（macOS/Codex）与 PR 测试方案记录的 Windows 真机结果、未验证项见[测试方案](docs/CLI-MODE-TEST-PLAN.zh.md)文首。
 
 模型选择回归时，先将同一团队的两个 Codex 成员配置成不同模型和推理等级。保存后重开，检查各成员选项、切换模型后无效等级的清除和按原名派工的实际参数。再用 Grok 成员和空配置 Codex 验收员检查反向链路。分别清空模型、推理强度和两者，确认没有残留参数，不改动全局配置。目录读取失败时应保留旧值并可重试。
 
