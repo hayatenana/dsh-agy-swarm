@@ -108,15 +108,18 @@ test('a Host cancellation re-queues the member instead of pausing it', async t =
   // 每次中断都是一个独立的 run，runId 不同；同一个 runId 的重复 end 另有去重用例。
   const end = (reason, runId) => f.rt.onEnd({ parentSessionId: f.root.id, id: left.id, runId, stopReason: reason })
   const notices = () => f.read().posts.filter(post => post.kind === 'notice').map(post => post.text)
-  const retryAnnouncements = () => notices().filter(text => text.includes('retrying up to 10×')).length
+  const interruptNotices = () => notices().filter(text => text.startsWith('@left interrupted by the Host'))
 
   // DSH reports `aborted` for a cancelled parent turn or an idle provider stream. That is not this
-  // member's failure: it stays deliverable so the end-of-turn retry re-drives it.
+  // member's failure: it stays deliverable so the end-of-turn retry re-drives it, and every attempt
+  // is announced (bounded at 3) with stage/error/partial artifacts.
   end('aborted', 'r1')
   assert.equal(byName(f.read(), 'left').state, 'waiting')
   assert.equal(f.read().members.find(member => member.id === left.id).fault, '')
-  assert.equal(retryAnnouncements(), 1, 'the first interruption is announced')
-  const retry = f.read().posts.filter(post => post.kind === 'notice' && post.text.includes('retrying up to 10×'))
+  assert.equal(interruptNotices().length, 1, 'the first interruption is announced')
+  assert.match(interruptNotices()[0], /attempt 1\/3/)
+  assert.match(interruptNotices()[0], /partial artifacts:/)
+  const retry = f.read().posts.filter(post => post.kind === 'notice' && post.text.startsWith('@left interrupted by the Host'))
   assert.equal(retry.length, 1, 'the retry announcement is posted exactly once')
   assert.equal(retry[0].from, 'system', 'the retry announcement is a system notice, not a forged user post')
   const wake = f.read().posts.filter(post => post.kind === 'post' && post.to?.includes('left'))
@@ -124,17 +127,20 @@ test('a Host cancellation re-queues the member instead of pausing it', async t =
   assert.equal(wake[0].from, 'system', 'the retry post is a system post, not a forged user message')
   assert.equal(notices().filter(text => text.includes('paused:')).length, 0)
 
-  // The rest of the budget stays quiet.
-  for (let attempt = 2; attempt <= 10; attempt += 1) end('aborted', `r${attempt}`)
-  assert.equal(byName(f.read(), 'left').state, 'waiting')
-  assert.equal(retryAnnouncements(), 1, 'middle retries do not post')
+  for (let attempt = 2; attempt <= 3; attempt += 1) {
+    end('aborted', `r${attempt}`)
+    assert.equal(byName(f.read(), 'left').state, 'waiting')
+    assert.match(interruptNotices().at(-1), new RegExp(`attempt ${attempt}/3`))
+  }
+  assert.equal(interruptNotices().length, 3, 'every retry attempt is announced, not silent')
 
-  // Only the give-up parks the member, and it says why.
-  end('aborted', 'r11')
+  // Only the give-up parks the member, and it says why with a terminal failure notice.
+  end('aborted', 'r4')
   const parked = f.read().members.find(member => member.id === left.id)
   assert.equal(parked.state, 'paused')
-  assert.equal(parked.fault, 'host-cancelled ×11')
-  assert.equal(notices().filter(text => text.includes('paused: host-cancelled ×11')).length, 1)
+  assert.equal(parked.fault, 'host-cancelled ×4')
+  assert.ok(notices().some(text => text.startsWith('@left failed after 3/3 attempts at run: host-cancelled aborted')),
+    'terminal failure notice records stage, attempts and partial artifacts')
 })
 
 test('a completed run clears the interruption budget', async t => {
@@ -143,7 +149,7 @@ test('a completed run clears the interruption budget', async t => {
   const left = byName(f.read(), 'left')
   const end = (reason, runId) => f.rt.onEnd({ parentSessionId: f.root.id, id: left.id, runId, stopReason: reason })
   const retryAnnouncements = () => f.read().posts
-    .filter(post => post.kind === 'notice' && post.text.includes('retrying up to 10×')).length
+    .filter(post => post.kind === 'notice' && post.text.startsWith('@left interrupted by the Host')).length
 
   end('aborted', 'r1')
   assert.equal(retryAnnouncements(), 1)
@@ -180,7 +186,7 @@ test('a duplicated end edge does not spend two retries', async t => {
   end()
   end()
   end()
-  const announced = f.read().posts.filter(post => post.kind === 'notice' && post.text.includes('retrying up to 10×'))
+  const announced = f.read().posts.filter(post => post.kind === 'notice' && post.text.startsWith('@left interrupted by the Host'))
   assert.equal(announced.length, 1, 'the same run settles once, so the budget is spent once')
   assert.equal(byName(f.read(), 'left').state, 'waiting')
 })
@@ -833,7 +839,7 @@ test('cancellation and disposal during preflight make no board writes', async t 
     f.ctx.llm.resolveCallConfig = async route => { entered.resolve(); await gate.promise; return route }
     let enabled = true
     const auto = new SwarmAutoStart({ rt: f.rt, config: f.getConfig, mode: { enabled: () => enabled } })
-    const observed = auto.maybeStart(f.root, { source: { kind: 'user' }, content: [{ type: 'text', text: 'fix api' }] })
+    const observed = auto.maybeStart(f.root, { source: { kind: 'user' }, content: [{ type: 'text', text: '鲸群出动 fix api' }] })
     const toolWait = auto.waitForStart(f.root)
     await entered.promise
     if (action === 'disable') { enabled = false; auto.cancel(f.root); enabled = true }
@@ -857,7 +863,7 @@ test('a lowered worker limit does not block a proposal because it creates no mem
   const gate = Promise.withResolvers(), entered = Promise.withResolvers()
   f.ctx.llm.resolveCallConfig = async route => { entered.resolve(); await gate.promise; return route }
   const auto = new SwarmAutoStart({ rt: f.rt, config: f.getConfig, mode: { enabled: () => true } })
-  const observed = auto.maybeStart(f.root, { source: { kind: 'user' }, content: [{ type: 'text', text: 'fix api' }] })
+  const observed = auto.maybeStart(f.root, { source: { kind: 'user' }, content: [{ type: 'text', text: '鲸群出动 fix api' }] })
   const toolWait = auto.waitForStart(f.root)
   await entered.promise
   f.setConfig({ ...config, maxWorkersPerRound: 1 })
@@ -1642,7 +1648,7 @@ test('the restart retry budget is counted from the board, not from process memor
   const left = byName(f.read(), 'left')
 
   // Each restore stands for a fresh process (interrupts is in-memory); the tally must still grow.
-  for (let round = 1; round <= 10; round++) {
+  for (let round = 1; round <= 3; round++) {
     f.rt.interrupts.clear()
     f.rt.change(f.root, f.read().id, { update: [{ id: left.id, state: 'working', fault: '' }] })
     f.rt.restore(f.root)
@@ -1653,8 +1659,8 @@ test('the restart retry budget is counted from the board, not from process memor
   f.rt.restore(f.root)
 
   const parked = byName(f.read(), 'left')
-  assert.equal(parked.state, 'paused', 'an eleventh restart parks the member instead of looping for ever')
-  assert.equal(parked.fault, 'host-cancelled ×11')
+  assert.equal(parked.state, 'paused', 'a fourth restart parks the member instead of looping for ever')
+  assert.equal(parked.fault, 'host-cancelled ×4')
 })
 
 test('a new round stops the idle active board it replaces', async t => {

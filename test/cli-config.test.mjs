@@ -369,7 +369,7 @@ test('Remote saveConfig persists CLI executor routes and rejects invalid ones wi
 })
 
 test('Remote options exposes real and mock CLI executors without dropping existing fields', async t => {
-  const f = remoteFixture(t, { config: { autoAssign: false, rules: [] } })
+  const f = remoteFixture(t, { config: { autoAssign: false, rules: [], presets_file: 'C:/__whale_pod_test__/missing-presets.json' } })
   const options = await f.remote.options({})
   assert.deepEqual(options.executors.map(item => item.id), ['codex', 'agy', 'grok'])
   assert.deepEqual(options.executors.map(item => item.label), ['Codex CLI', 'agy CLI（Mock）', 'Grok CLI'])
@@ -405,7 +405,7 @@ test('Remote options exposes real and mock CLI executors without dropping existi
 })
 
 test('Remote options keeps executors when the provider catalog is unavailable', async t => {
-  const offline = remoteFixture(t, { config: { autoAssign: false, rules: [] }, providerError: 'Provider directory offline' })
+  const offline = remoteFixture(t, { config: { autoAssign: false, rules: [], presets_file: 'C:/__whale_pod_test__/missing-presets.json' }, providerError: 'Provider directory offline' })
   const options = await offline.remote.options({})
   assert.deepEqual(options.providers, [])
   assert.equal(options.providerError, 'Provider directory offline')

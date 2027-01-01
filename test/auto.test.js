@@ -67,33 +67,45 @@ function autoHarness(t, { board = null, enabled = true } = {}) {
 }
 const userText = text => ({ source: { kind: 'user' }, content: [{ type: 'text', text }] })
 
-// 0.9.73：模式开启后每条直接文本消息都等价 /swarm——短确认与问句都不再跳过。
-test('every direct text message starts a round in mode, including confirmations and questions', async t => {
-  for (const text of ['继续', '好的', '知道了！', '今天这个 API 为什么报错？', '这个 API 改好了吗']) {
+// 本地 v2：模式开启后仅触发词开板，触发词从 objective 剥离；普通消息不再自动开板。
+test('trigger words start a round in mode and are stripped; ordinary messages never open one', async t => {
+  const cases = [
+    ['鲸群出动 继续', '继续'],
+    ['派sub 好的', '好的'],
+    ['出动鲸群：知道了！', '知道了！'],
+    ['派个sub 今天这个 API 为什么报错？', '今天这个 API 为什么报错？'],
+    ['鲸群出动 这个 API 改好了吗', '这个 API 改好了吗'],
+  ]
+  for (const [text, expected] of cases) {
     const f = autoHarness(t)
     await f.auto.maybeStart(f.root, userText(text))
-    assert.deepEqual(f.calls.map(call => call.objective), [text], `${text} must open a round`)
+    assert.deepEqual(f.calls.map(call => call.objective), [expected], `${text} must open a round with stripped objective`)
     assert.equal(f.calls[0].delivery, 'prompt', '自动路径把说明放在系统提示里，不插合成 user 消息')
     assert.deepEqual(f.calls[0].attachments, [], '自动路径不携带附件')
     assert.equal(f.calls[0].allowed, true)
+  }
+  for (const text of ['继续', '好的', '今天这个 API 为什么报错？']) {
+    const f = autoHarness(t)
+    await f.auto.maybeStart(f.root, userText(text))
+    assert.deepEqual(f.calls, [], `ordinary message "${text}" must not open a round`)
   }
 })
 
 test('auto start keeps skipping non-user, empty, manual, disabled and over-limit input', async t => {
   const f = autoHarness(t)
-  await f.auto.maybeStart(f.root, { source: { kind: 'agy-swarm' }, content: [{ type: 'text', text: '继续' }] })
+  await f.auto.maybeStart(f.root, { source: { kind: 'agy-swarm' }, content: [{ type: 'text', text: '鲸群出动 继续' }] })
   await f.auto.maybeStart(f.root, userText('   '))
   await f.auto.maybeStart(f.root, userText('/swarm 修一下'))
-  await f.auto.maybeStart(f.root, userText('x'.repeat(50_001)))
+  await f.auto.maybeStart(f.root, userText('鲸群出动 ' + 'x'.repeat(50_001)))
   assert.deepEqual(f.calls, [])
   const off = autoHarness(t, { enabled: false })
-  await off.auto.maybeStart(off.root, userText('继续'))
-  assert.deepEqual(off.calls, [], 'a disabled Session never auto-starts')
+  await off.auto.maybeStart(off.root, userText('鲸群出动 继续'))
+  assert.deepEqual(off.calls, [], 'a disabled Session never auto-starts even on a trigger word')
   const sub = autoHarness(t)
   const child = { id: 'child', session: { header: { origin: 'subagent', parentSession: 'root' } } }
   sub.rt.ctx.agents.get = id => id === 'child' ? child : id === 'root' ? sub.root : undefined
   sub.rt.ctx.subagents.rootOf = () => sub.root
-  await sub.auto.maybeStart(child, userText('继续'))
+  await sub.auto.maybeStart(child, userText('鲸群出动 继续'))
   assert.deepEqual(sub.calls, [], 'a subagent session never opens its own round')
 })
 
@@ -104,14 +116,14 @@ test('a live board reuses the existing round instead of opening a new one', asyn
       { id: 'w', role: 'worker', state: 'working' },
     ], posts: [] }
   const f = autoHarness(t, { board: live })
-  await f.auto.maybeStart(f.root, userText('继续'))
+  await f.auto.maybeStart(f.root, userText('鲸群出动 继续'))
   assert.deepEqual(f.calls, [], 'a second message while the round is live opens nothing')
   const fresh = autoHarness(t, { board: { ...live, members: [
     { id: 'c', role: 'coordinator', state: 'working' },
     { id: 'w', role: 'worker', state: 'waiting' },
   ], posts: [{ no: 1, at: new Date(Date.now() - LIVE_WINDOW_MS - 1_000).toISOString() }] } })
-  await fresh.auto.maybeStart(fresh.root, userText('继续'))
-  assert.deepEqual(fresh.calls.map(call => call.objective), ['继续'], 'an idle round yields to the next message')
+  await fresh.auto.maybeStart(fresh.root, userText('鲸群出动 继续'))
+  assert.deepEqual(fresh.calls.map(call => call.objective), ['继续'], 'an idle round yields to the next trigger-word message')
 })
 
 // 0.9.34：规则模板的 worker 结构上就没有 acceptance/owns（config.js 的 normalizeWorker 没这两个字段），

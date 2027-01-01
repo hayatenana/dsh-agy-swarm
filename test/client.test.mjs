@@ -267,7 +267,7 @@ test('clean client payloads are accepted by the actual Host config normalizer', 
 })
 
 test('Host task and role catalogs drive generated rules, custom keywords and deterministic aliases', () => {
-  const raw = { ...configurationOptions(), providers: [{ id: 'test', name: 'Test provider' }] }
+  const raw = { ...configurationOptions({ presets_file: 'C:/__whale_pod_test__/missing-presets.json' }), providers: [{ id: 'test', name: 'Test provider' }] }
   const options = pure.prepareOptions(raw, 'zh')
   assert.equal(options.taskTypes.length, 8)
   assert.equal(options.roles.find(role => role.id === 'frontend').label, '前端工程师')
@@ -319,7 +319,7 @@ test('Host task and role catalogs drive generated rules, custom keywords and det
 })
 
 test('legacy configuration metadata is inferred for display while clean saves preserve explicit choices', () => {
-  const raw = { ...configurationOptions(), providers: [{ id: 'test', name: 'Test provider' }] }
+  const raw = { ...configurationOptions({ presets_file: 'C:/__whale_pod_test__/missing-presets.json' }), providers: [{ id: 'test', name: 'Test provider' }] }
   const options = pure.prepareOptions(raw, 'zh')
   const config = validConfig()
   delete config.rules[0].taskTypes
@@ -2165,7 +2165,7 @@ function createSettingsHarness(remoteCall) {
 test('settings team CTA is idempotent across repeated clicks and double clicks', async () => {
   const remote = async key => {
     if (key === 'config') return { config: { quietMs: 30000, autoAssign: false, rules: [] } }
-    if (key === 'options') return configurationOptions()
+    if (key === 'options') return configurationOptions({ presets_file: 'C:/__whale_pod_test__/missing-presets.json' })
     throw new Error(`unused ${key}`)
   }
   const ui = createSettingsHarness(remote)
@@ -2199,7 +2199,7 @@ test('settings access controls save exact entries and keep Host validation error
   const message = 'Model other/moma/kimi-k3.1-pro is blocked for this Whale Pod. Remove it from blockedModels or pick another model.'
   const remote = async (key, args) => {
     if (key === 'config') return { config: { quietMs: 30000, autoAssign: true, rules: [], blockedModels: [], maxWorkersPerRound: 8 } }
-    if (key === 'options') return configurationOptions()
+    if (key === 'options') return configurationOptions({ presets_file: 'C:/__whale_pod_test__/missing-presets.json' })
     if (key === 'saveConfig') { payload = args.config; throw new Error(message) }
     throw new Error(`unused ${key}`)
   }
@@ -2224,7 +2224,7 @@ test('settings edit role model defaults with blank inheritance, dirty saving, re
   const stored = { autoAssign: true, narrator: false, quietMs: 30000, rules: [], blockedModels: [], maxWorkersPerRound: 8 }
   const remote = async (key, args) => {
     if (key === 'config') return { config: structuredClone(stored) }
-    if (key === 'options') return configurationOptions()
+    if (key === 'options') return configurationOptions({ presets_file: 'C:/__whale_pod_test__/missing-presets.json' })
     if (key === 'saveConfig') { saves += 1; payload = structuredClone(args.config); return { config: structuredClone(args.config) } }
     throw new Error('unexpected endpoint ' + key)
   }
@@ -2300,7 +2300,7 @@ test('language switching localizes options without reloading or overwriting a di
   const remote = async key => {
     calls.push(key)
     if (key === 'config') return { config: { quietMs: 30000, autoAssign: false, rules: [] } }
-    if (key === 'options') return configurationOptions()
+    if (key === 'options') return configurationOptions({ presets_file: 'C:/__whale_pod_test__/missing-presets.json' })
     throw new Error(`unused ${key}`)
   }
   const ui = createSettingsHarness(remote)
@@ -2320,7 +2320,7 @@ test('a delayed save updates baseline without replacing edits made while saving'
   let resolveSave, savedPayload, savedBaseline
   const remote = async (key, args) => {
     if (key === 'config') return { config: { quietMs: 30000, autoAssign: false, rules: [] } }
-    if (key === 'options') return configurationOptions()
+    if (key === 'options') return configurationOptions({ presets_file: 'C:/__whale_pod_test__/missing-presets.json' })
     if (key === 'saveConfig') {
       savedPayload = args.config
       savedBaseline = args.baseline
@@ -2350,7 +2350,7 @@ test('settings navigation restores dirty drafts and async config cannot overwrit
   let servedAutoAssign = false
   const remote = async (key, args) => {
     if (key === 'config') return { config: { quietMs: 30000, autoAssign: servedAutoAssign, rules: [] } }
-    if (key === 'options') return configurationOptions()
+    if (key === 'options') return configurationOptions({ presets_file: 'C:/__whale_pod_test__/missing-presets.json' })
     if (key === 'saveConfig') {
       servedAutoAssign = args.config.autoAssign
       return { config: args.config }
@@ -2398,7 +2398,7 @@ test('settings navigation restores dirty drafts and async config cannot overwrit
 
 test('choice cards support roving keyboard focus and template radio semantics', () => {
   const ui = createSettingsHarness(async () => { throw new Error('unused') })
-  const options = pure.prepareOptions({ ...configurationOptions(), providers: [] }, 'zh')
+  const options = pure.prepareOptions({ ...configurationOptions({ presets_file: 'C:/__whale_pod_test__/missing-presets.json' }), providers: [] }, 'zh')
   let taskChanges = 0, focused = -1
   let tree = ui.renderControl('TaskTypePicker', {
     options: options.taskTypes, selected: ['frontend'], labelledBy: 'tasks-heading',
@@ -2502,7 +2502,7 @@ test('narrow settings routes use one column and pending saves expose aria-busy',
   let resolveSave
   const remote = async (key, args) => {
     if (key === 'config') return { config: { quietMs: 30000, autoAssign: false, rules: [] } }
-    if (key === 'options') return configurationOptions()
+    if (key === 'options') return configurationOptions({ presets_file: 'C:/__whale_pod_test__/missing-presets.json' })
     if (key === 'saveConfig') return new Promise(resolve => { resolveSave = () => resolve({ config: args.config }) })
     throw new Error(`unused ${key}`)
   }
@@ -2529,8 +2529,8 @@ test('Provider catalog degradation preserves legacy routes and permits unrelated
   let available = false, savedPayload
   const remote = async (key, args) => {
     if (key === 'config') return { config: existing }
-    if (key === 'options') return available ? { ...configurationOptions(), providers: [{ id: 'test', name: 'Test provider' }] } :
-      { ...configurationOptions(), providers: [], providerError: 'catalog offline' }
+    if (key === 'options') return available ? { ...configurationOptions({ presets_file: 'C:/__whale_pod_test__/missing-presets.json' }), providers: [{ id: 'test', name: 'Test provider' }] } :
+      { ...configurationOptions({ presets_file: 'C:/__whale_pod_test__/missing-presets.json' }), providers: [], providerError: 'catalog offline' }
     if (key === 'saveConfig') { savedPayload = args.config; return { config: args.config } }
     throw new Error(`unused ${key}`)
   }
@@ -3029,7 +3029,7 @@ test('settings can create, save and reopen an inherited team without a model cat
   let stored = hostNormalizeConfig(), saves = 0
   const remote = async (key, args) => {
     if (key === 'config') return { config: structuredClone(stored) }
-    if (key === 'options') return configurationOptions()
+    if (key === 'options') return configurationOptions({ presets_file: 'C:/__whale_pod_test__/missing-presets.json' })
     if (key === 'saveConfig') {
       saves++
       stored = hostNormalizeConfig(JSON.parse(JSON.stringify(args.config)))
@@ -3559,7 +3559,7 @@ test('boardStats and the settings narrator switch keep the narrator out of deliv
   // 设置页渲染：开关在「全局开关」区，可切换并写入 draft
   const remote = async name => {
     if (name === 'config') return { config: { autoAssign: true, narrator: false, quietMs: 30000, rules: [] } }
-    if (name === 'options') return configurationOptions()
+    if (name === 'options') return configurationOptions({ presets_file: 'C:/__whale_pod_test__/missing-presets.json' })
     throw new Error('unexpected endpoint ' + name)
   }
   const ui = createSettingsHarness(remote)

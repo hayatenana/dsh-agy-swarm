@@ -87,7 +87,7 @@ test('SwarmMode writes one idempotent record and reads the folded selection back
 test('an enabled Session starts exactly one swarm from a user message and injects no guidance message', async t => {
   const f = fixture(t)
   f.enable(true)
-  await f.auto.maybeStart(f.root, userMessage('Compare two independent files'))
+  await f.auto.maybeStart(f.root, userMessage('鲸群出动 Compare two independent files'))
   const board = f.board()
   assert.ok(board, 'a board is opened from the message')
   assert.equal(board.objective, 'Compare two independent files')
@@ -102,7 +102,7 @@ test('an enabled Session starts exactly one swarm from a user message and inject
   assert.match(f.rt.roundNote(f.root), /use swarm_assign now to staff at least one worker/)
   assert.match(f.rt.roundNote(f.root), /do not answer it yourself and do not do the work yourself/)
   // 同一会话在 board 还活着时再来一条消息：仍然只有一轮。
-  await f.auto.maybeStart(f.root, userMessage('and now the second question'))
+  await f.auto.maybeStart(f.root, userMessage('鲸群出动 and now the second question'))
   assert.equal(f.board().id, board.id, 'the open board is never replaced')
   assert.equal(f.board().posts.filter(post => post.kind === 'goal').length, 1)
   assert.deepEqual(f.inbox, [], 'no second guidance is injected either')
@@ -110,7 +110,7 @@ test('an enabled Session starts exactly one swarm from a user message and inject
 
 test('a disabled Session, synthetic context and the manual command never auto-start', async t => {
   const off = fixture(t)
-  await off.auto.maybeStart(off.root, userMessage('Compare two files'))
+  await off.auto.maybeStart(off.root, userMessage('鲸群出动 Compare two files'))
   assert.equal(off.board(), null, 'the selection defaults off in a new Session')
   assert.equal(off.inbox.length, 0)
 
@@ -127,7 +127,7 @@ test('a disabled Session, synthetic context and the manual command never auto-st
 test('a message beyond the objective limit is logged instead of opening a board', async t => {
   const f = fixture(t)
   f.enable(true)
-  await f.auto.maybeStart(f.root, userMessage('x'.repeat(50_001)))
+  await f.auto.maybeStart(f.root, userMessage('鲸群出动 ' + 'x'.repeat(50_001)))
   assert.equal(f.board(), null)
   assert.equal(f.warnings.length, 1)
   assert.match(f.warnings[0], /objective limit/)
@@ -141,8 +141,8 @@ test('concurrent messages share one in-flight start and a subagent turn starts n
     workers: [{ name: 'api-worker', brief: 'Fix API', provider: 'test', model: 'base' }] }]
   const f = fixture(t, { rules })
   f.enable(true)
-  const first = f.auto.maybeStart(f.root, userMessage('Fix API'))
-  const second = f.auto.maybeStart(f.root, userMessage('Fix API again'))
+  const first = f.auto.maybeStart(f.root, userMessage('鲸群出动 Fix API'))
+  const second = f.auto.maybeStart(f.root, userMessage('鲸群出动 Fix API again'))
   assert.equal(first, second, 'concurrent messages share one in-flight start')
   await Promise.all([first, second])
   assert.equal(f.log.filter(event => event.type === 'plugin:dsh-agy-swarm/change' && event.data?.open).length, 1,
@@ -176,24 +176,24 @@ test('a failed automatic start is logged instead of breaking the turn', async t 
     return route
   }
   f.enable(true)
-  await f.auto.maybeStart(f.root, userMessage('Fix API'))
+  await f.auto.maybeStart(f.root, userMessage('鲸群出动 Fix API'))
   assert.equal(f.board(), null, 'the rejected route leaves no open board')
   assert.equal(f.inbox.length, 0)
   assert.equal(f.warnings.length, 1)
   assert.match(f.warnings[0], /agy-swarm auto start: .*No live adapter accepts test\/fast/)
 })
 
-test('short confirmations and questions open a round when no board is live (0.9.73)', async t => {
+test('trigger-word messages open a round when no board is live; ordinary ones do not', async t => {
   const rules = [{ id: 'api', name: 'API', enabled: true, match: 'any', keywords: ['api'], taskTypes: [],
     workers: [{ name: 'api-worker', brief: 'Fix API', provider: 'test', model: 'base' }] }]
-  for (const text of ['继续', '好的', '今天这个 API 为什么报错？']) {
+  for (const text of ['鲸群出动 继续', '派sub 好的', '出动鲸群：今天这个 API 为什么报错？']) {
     const f = fixture(t, { rules })
     f.enable(true)
     await f.auto.maybeStart(f.root, userMessage(text))
     const board = f.board()
     assert.ok(board, `${text} must open a round`)
     assert.equal(board.phase, 'active')
-    assert.equal(board.objective, text)
+    assert.equal(board.objective, text.replace(/^(鲸群出动|派sub|出动鲸群)[：:\s]*/, ''))
     assert.deepEqual(f.inbox, [], `${text} must never inject a synthetic user message`)
     if (/api/i.test(text)) {
       assert.match(f.rt.roundNote(f.root), /NOT staffed automatically/, 'a question that matches a rule is proposed, not downgraded')
@@ -207,6 +207,13 @@ test('short confirmations and questions open a round when no board is live (0.9.
       assert.deepEqual(f.starts, [])
     }
   }
+  for (const text of ['继续', '好的', '今天这个 API 为什么报错？']) {
+    const f = fixture(t, { rules })
+    f.enable(true)
+    await f.auto.maybeStart(f.root, userMessage(text))
+    assert.equal(f.board(), null, `ordinary message "${text}" must not auto-open a round`)
+    assert.equal(f.inbox.length, 0)
+  }
 })
 
 test('a rule-matched question only posts a candidate roster and requires swarm_assign in this turn', async t => {
@@ -214,7 +221,7 @@ test('a rule-matched question only posts a candidate roster and requires swarm_a
     workers: [{ name: 'fe-worker', brief: 'Rework settings', provider: 'test', model: 'base' }] }]
   const f = fixture(t, { rules })
   f.enable(true)
-  await f.auto.maybeStart(f.root, userMessage('能不能把设置页重做一下？'))
+  await f.auto.maybeStart(f.root, userMessage('鲸群出动 能不能把设置页重做一下？'))
   const board = f.board()
   assert.ok(board)
   assert.equal(board.phase, 'active')
@@ -244,7 +251,7 @@ test('autoAssign=false still opens a round and requires swarm_assign even for a 
     workers: [{ name: 'api-worker', brief: 'Fix API', provider: 'test', model: 'base' }] }]
   const f = fixture(t, { autoAssign: false, rules })
   f.enable(true)
-  await f.auto.maybeStart(f.root, userMessage('今天这个 API 为什么报错？'))
+  await f.auto.maybeStart(f.root, userMessage('鲸群出动 今天这个 API 为什么报错？'))
   const board = f.board()
   assert.ok(board)
   assert.equal(board.phase, 'active')
@@ -265,7 +272,7 @@ test('an automatic round without a matching rule still injects nothing', async t
   const f = fixture(t, { rules: [{ id: 'api', name: 'API', enabled: true, match: 'any', keywords: ['api'],
     taskTypes: [], workers: [{ name: 'api-worker', brief: 'Fix API', provider: 'test', model: 'base' }] }] })
   f.enable(true)
-  await f.auto.maybeStart(f.root, userMessage('Rearrange the discussion board typography'))
+  await f.auto.maybeStart(f.root, userMessage('鲸群出动 Rearrange the discussion board typography'))
   const board = f.board()
   assert.equal(board?.phase, 'active', '没有规则命中也会开一轮，由协调者手动派工')
   assert.deepEqual(board.members.map(member => member.name), ['coordinator', 'monitor'])
@@ -312,7 +319,7 @@ test('an unauthorized rule route surfaces on the board instead of vanishing into
   // The user never authorized any child route, so the pinned rule route is refused.
   f.append(f.root.session, 'subagent/model-selection-policy', { allowedModels: [] })
   f.enable(true)
-  await f.auto.maybeStart(f.root, userMessage('Fix API'))
+  await f.auto.maybeStart(f.root, userMessage('鲸群出动 Fix API'))
 
   assert.equal(f.inbox.length, 0, 'nothing is injected into the transcript')
   assert.equal(f.warnings.length, 1, 'the host log still records the failure')
